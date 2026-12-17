@@ -1,21 +1,52 @@
 # Recompiles Pikmin 4 from game\ into build\ with SwitchRECOMP.
-# Usage (PowerShell, from the repo root):  .\scripts\build.ps1 [-Cc gcc|tcc] [-Native]
-param([string]$Cc = "gcc", [switch]$Native)
+# Usage (PowerShell, from the repo root):
+#   .\scripts\build.ps1 [-Cc gcc|tcc|C:\path\to\gcc.exe] [-Python C:\path\to\python.exe] [-Game D:\path\to\game] [-Native]
+# By default it uses SwitchRECOMP's own Python and GCC (fetched by its Install.bat on the first run).
+# To use ones already on the PC instead, pass -Python (any Python 3) and -Cc with a compiler on PATH or a full path,
+# e.g. -Python python -Cc C:\WinLibs\mingw64\bin\gcc.exe ; then Install.bat is not run.
+# Note: the source checkout of SwitchRECOMP has no bundled tcc\ (that comes in its release package), so -Cc tcc only
+# works if tcc is on PATH.
+param(
+  [string]$Cc = "gcc",
+  [string]$Python,
+  [string]$Game,
+  [switch]$Native
+)
+# The runtime (Pikmin4.exe) is compiled from external\SwitchRECOMP\runtime with the same compiler. If -Cc is tcc it
+# cannot be (TCC has no C++): build it once with gcc, or keep the Pikmin4.exe already in build\.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $sr = Join-Path $root "external\SwitchRECOMP"
-$game = Join-Path $root "game"
+if (-not $Game) { $Game = Join-Path $root "game" }
 $out = Join-Path $root "build"
 
-if (-not (Test-Path "$game\exefs\main")) { throw "No game\exefs\main. Run scripts\extract.ps1 first." }
-if (-not (Test-Path "$sr\python\python.exe")) {
-  Write-Host "First run: fetching SwitchRECOMP's Python and GCC (Install.bat)..."
-  Push-Location $sr; cmd /c Install.bat; Pop-Location
+if (-not (Test-Path "$Game\exefs\main")) { throw "No $Game\exefs\main. Run scripts\extract.ps1 first." }
+if (-not $Python) {
+  $Python = "$sr\python\python.exe"
+  if (-not (Test-Path $Python)) {
+    Write-Host "First run: fetching SwitchRECOMP's Python and GCC (Install.bat)..."
+    Push-Location $sr; cmd /c "Install.bat < NUL"; Pop-Location
+    if (-not (Test-Path $Python)) { throw "Install.bat did not produce $Python" }
+  }
 }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-$opts = @("$sr\switchrecomp.py", $game, "-o", "$out\Pikmin4", "--cc", $Cc, "-O", "3")
+# Local fixes to the submodule (patches\*.patch), applied once; e.g. GCC 14+ rejects implicit declarations.
+foreach ($p in Get-ChildItem "$root\patches" -Filter *.patch | Sort-Object Name) {
+  git -C $sr apply --reverse --check $p.FullName 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    git -C $sr apply $p.FullName
+    if ($LASTEXITCODE -ne 0) { throw "could not apply $($p.Name) to external\SwitchRECOMP" }
+  }
+}
+# -o is a name only (SwitchRECOMP strips path characters from it); the folder goes in --outdir.
+$opts = @("-I", "$sr\switchrecomp.py", $Game, "--outdir", $out, "-o", "Pikmin4", "--cc", $Cc, "-O", "3")
 if ($Native) { $opts += "--native" }
-& "$sr\python\python.exe" @opts
-if ($LASTEXITCODE -ne 0) { throw "recompile failed ($LASTEXITCODE)" }
+$t0 = Get-Date
+# Windows PowerShell turns a native program's stderr into errors, so don't stop on them here; the exit code decides.
+$ErrorActionPreference = "Continue"
+& $Python @opts 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath "$out\recompile.log"
+$code = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($code -ne 0) { throw "recompile failed ($code), see $out\recompile.log" }
 Copy-Item "$root\config\pikmin4.ini" "$out\Pikmin4.ini" -Force
-Write-Host "Built $out\Pikmin4.exe"
+Write-Host ("Built $out\Pikmin4.exe in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
