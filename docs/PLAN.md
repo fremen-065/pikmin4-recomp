@@ -10,7 +10,7 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
 | 2. First recompile | Done (3 passes with run-time hints; 0 functions left to the interpreter in a 60 s run) |
 | 3. Boot to title screen | Done: keyboard input reaches the title screen and main menu, sound plays. 3D title background is black (compute shaders with SUST and bindless texture handles not translated yet) |
-| 4. Playable at 30 fps | In progress: the Story intro plays through to the first controllable tutorial scene (recompile #5). patches/0003 tracks bindless handles across control flow; patches/0004 adds compute stores to 3D surfaces, so no compute dispatch is skipped now. About 27 fps over a 5-minute run. Left: 14 TEX.B shaders with untracked handles (about 24k skipped draws), the hazy/overexposed look, 93 functions still interpreted, VP9 movies |
+| 4. Playable at 30 fps | In progress: the Story intro plays through to the first controllable tutorial scene (recompile #6, 4 functions still interpreted). patches/0003 and 0005 track bindless texture handles across control flow and predicates, patches/0004 adds compute stores to 3D surfaces: no draw or compute dispatch is skipped in that run. About 27 fps over a 5-minute run. Left: the hazy/overexposed look, VP9 movies, gameplay past the tutorial |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
 | 7. Polish and release tooling | Not started |
