@@ -1,0 +1,2 @@
+# git apply needs the patches byte-exact (the submodule sources use LF)
+*.patch eol=lf
