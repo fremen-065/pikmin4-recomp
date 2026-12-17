@@ -39,9 +39,10 @@ foreach ($p in Get-ChildItem "$root\patches" -Filter *.patch | Sort-Object Name)
     if ($LASTEXITCODE -ne 0) { throw "could not apply $($p.Name) to external\SwitchRECOMP" }
   }
 }
-# The Vulkan renderer (default in config\pikmin4.ini) needs a runtime linked with libsnxvk.a; build it once.
-if (-not $NoVulkan -and -not (Test-Path "$sr\runtime\snxvk\libsnxvk.a")) {
-  & "$PSScriptRoot\build-vulkan.ps1" -Python $Python -Cc $Cc
+# The Vulkan renderer (default in config\pikmin4.ini) and Opus audio need a runtime linked with libsnxvk.a and
+# libopus.a; build them once.
+if (-not $NoVulkan -and -not ((Test-Path "$sr\runtime\snxvk\libsnxvk.a") -and (Test-Path "$sr\runtime\opus\win\libopus.a"))) {
+  & "$PSScriptRoot\build-runtime.ps1" -Python $Python -Cc $Cc
 }
 # -o is a name only (SwitchRECOMP strips path characters from it); the folder goes in --outdir.
 $opts = @("-I", "$sr\switchrecomp.py", $Game, "--outdir", $out, "-o", "Pikmin4", "--cc", $Cc, "-O", "3")
