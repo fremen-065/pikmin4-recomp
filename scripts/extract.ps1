@@ -1,7 +1,8 @@
 # Extracts YOUR OWN Pikmin 4 dump into game\exefs and game\romfs.
 # Usage (PowerShell, from the repo root):
 #   .\scripts\extract.ps1 -Keys C:\switch\prod.keys -Base C:\dumps\Pikmin4.nsp [-Update C:\dumps\Pikmin4_v1.x.nsp]
-# Needs hactoolnet.exe on PATH (LibHac releases: https://github.com/Thealexbarney/LibHac/releases).
+# Prefer nstool (https://github.com/jakcron/nstool/releases), which handles key generation 16; hactool 1.4.0 does not.
+# This script still uses hactoolnet syntax and is being switched to nstool.
 # Keys and dumps are read where they are. Temporary files go to %TEMP%; only game\ (git-ignored) is written in the repo.
 # For an XCI, pass -Base game.xci; it is unpacked from its secure partition.
 param(

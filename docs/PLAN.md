@@ -7,8 +7,8 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | Phase | Status |
 | --- | --- |
 | 0. Scaffold, guardrails, base chosen | Done |
-| 1. Extraction on the owner's PC | Waiting on owner's dump, keys and PC access |
-| 2. First recompile | Not started |
+| 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
+| 2. First recompile | Waiting on build approval and GitHub sign-in on the PC |
 | 3. Boot to title screen | Not started |
 | 4. Playable at 30 fps | Not started |
 | 5. Adjustable resolution | Not started |
@@ -60,6 +60,15 @@ need an HLE fast path.
 2. `.\scripts\extract.ps1 -Keys ... -Base ... -Update ...` with hactoolnet. Output: `game\exefs` (`main`, `rtld`,
    `sdk`, `subsdk*`, `main.npdm`) and `game\romfs`.
 3. Record the **game version** and the SHA-256 of `exefs\main` in this doc. Every patch targets one exact version.
+
+### Recorded dump (the maintainer's PC)
+
+- Base game only, **version 1.0.0** (`[v0][Base]` NSP), no update. Key generation 16.
+- Engine: **Unreal Engine 4.26.2**, IoStore paks (`Carrot4/Content/Paks/Carrot4-Switch.pak`, `.ucas`, `.utoc`).
+- `exefs/main` 65,893,015 bytes, SHA-256 `00d69574a052dd526aa059ce8e5141a4b4ac65f751fa91d5584187c0a2da9c02`
+  (about 97 MB of code once decompressed). `sdk` 5.6 MB, `subsdk0` 3.4 MB, `rtld`, `main.npdm`.
+- Extractor: **nstool 1.9.2** (jakcron). hactool 1.4.0 fails silently on key generation 16. LibHac not used.
+- All patches target 1.0.0 until an update is dumped.
 
 ## Phase 2: recompile
 
