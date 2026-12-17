@@ -1,0 +1,103 @@
+diff --git a/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c b/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
+index e60febb..9e51f39 100644
+--- a/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
++++ b/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
+@@ -1004,6 +1004,89 @@ static int direct_def_dominates(const u64* insn, u32 n, u32 def, u32 use) {
+     return 1;
+ }
+ 
++/* pikmin4-recomp patch: direct_def_dominates only accepts straight regions, so a handle loaded before an if/else or a
++   loop that samples inside it was rejected ("untracked texture handle", most of UE4's pixel shaders). This follows
++   the control flow instead: no path may reach use from the entry or from another write of reg without passing def.
++   Over-approximated: SYNC, BRK and CONT may go to any SSY, PBK or PCNT target, RET to any return point. 0 if unsure. */
++static void direct_flow_push(u32* stack, u32* sp, u32 n, u32 x) {
++    while (x < n && !IDX_OK(x)) x++;
++    if (x < n) stack[(*sp)++] = x;
++}
++static int direct_def_reaches_only(const u64* insn, u32 n, u32 def, u32 use, u32 reg) {
++    u32 *stack, *setup, sp = 0, nsetup = 0, k;
++    u8* seen;
++    int ok = 1;
++    if (n > 65536) return 0;
++    stack = malloc(sizeof(u32) * (size_t)n * 66);
++    setup = malloc(sizeof(u32) * (size_t)n);
++    seen = calloc(n, 1);
++    if (!stack || !setup || !seen) { free(stack); free(setup); free(seen); return 0; }
++    for (k = 11; k < n; k++) {
++        const Op* op;
++        if (!IDX_OK(k)) continue;
++        op = decode(insn[k]);
++        if (!op) { ok = 0; goto done; }
++        if (op->id == O_JMP) { ok = 0; goto done; }
++        if (op->id == O_SSY || op->id == O_PBK || op->id == O_PCNT || op->id == O_PRET) setup[nsetup++] = bra_target(insn[k], k);
++        if (op->id == O_CAL) setup[nsetup++] = k + 1 + ((k + 1 - 10) % 4 == 0);
++    }
++    direct_flow_push(stack, &sp, n, 11);
++    for (k = 11; k < n; k++) {
++        const Op* op;
++        if (!IDX_OK(k) || k == def || k == use) continue;
++        op = decode(insn[k]);
++        if (shader_writes_reg(insn[k], op->id, reg)) { seen[k] = 2; stack[sp++] = k; }
++    }
++    while (sp) {
++        if ((size_t)sp + nsetup + 66 > (size_t)n * 66) { ok = 0; break; }
++        u32 x = stack[--sp], t;
++        const Op* op;
++        int always, count;
++        u32 targets[64];
++        u8 elsewhere[64];
++        if (x >= n || x == def) continue;
++        if (seen[x] == 1) continue;
++        if (x == use) { ok = 0; break; }
++        seen[x] = 1;
++        op = decode(insn[x]);
++        always = B(insn[x], 16, 4) == 7;
++        switch (op->id) {
++            case O_EXIT: case O_KIL: case O_RET: case O_SYNC: case O_BRK: case O_CONT: case O_BRA: case O_BRX:
++                if (op->id == O_RET)
++                    for (t = 0; t < nsetup; t++) direct_flow_push(stack, &sp, n, setup[t]);
++                if (op->id == O_SYNC || op->id == O_BRK || op->id == O_CONT) {
++                    /* structured flow: the innermost SSY / PBK still open at x (its target after x), or the last
++                       PCNT before x */
++                    int want = op->id == O_SYNC ? O_SSY : op->id == O_BRK ? O_PBK : O_PCNT, found = 0;
++                    for (k = x; k-- > 11;) {
++                        const Op* s;
++                        if (!IDX_OK(k)) continue;
++                        s = decode(insn[k]);
++                        if (s && s->id == want && (want == O_PCNT || bra_target(insn[k], k) > x)) {
++                            direct_flow_push(stack, &sp, n, bra_target(insn[k], k)); found = 1; break; }
++                    }
++                    if (!found) { ok = 0; goto done; }
++                }
++                if (op->id == O_BRA || op->id == O_BRX) {
++                    count = direct_flow_targets(insn, n, x, targets, elsewhere);
++                    if (count < 0) { ok = 0; goto done; }
++                    for (t = 0; t < (u32)count; t++) direct_flow_push(stack, &sp, n, targets[t]);
++                }
++                if (!always) direct_flow_push(stack, &sp, n, x + 1);
++                break;
++            case O_CAL:
++                direct_flow_push(stack, &sp, n, bra_target(insn[x], x));
++                if (!always) direct_flow_push(stack, &sp, n, x + 1);
++                break;
++            default:
++                direct_flow_push(stack, &sp, n, x + 1);
++                break;
++        }
++    }
++done:
++    free(stack); free(setup); free(seen);
++    return ok;
++}
+ /* The instruction that last wrote reg before index, as its first destination, or -1. In index's basic block, a
+    write under a predicate reaches only an instruction under the same one, with no predicate written between them:
+    the compiler loads a handle and uses it under the guard of one side of a branch it made predicated. Across flow,
+@@ -1043,7 +1126,7 @@ static int direct_reaching_def(const u64* insn, u32 n, u32 index, u32 reg) {
+         /* A write that reaches reg from a lower destination leaves no single source. */
+         if (B(insn[j], 0, 8) != reg) return -1;
+         if (B(insn[j], 16, 4) != 7 && (crossed || B(insn[j], 16, 4) != guard || pred_written)) return -1;
+-        return !crossed || direct_def_dominates(insn, n, j, index) ? (int)j : -1;
++        return !crossed || direct_def_dominates(insn, n, j, index) || direct_def_reaches_only(insn, n, j, index, reg) ? (int)j : -1;
+     }
+     return -1;
+ }

@@ -10,7 +10,7 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
 | 2. First recompile | Done (3 passes with run-time hints; 0 functions left to the interpreter in a 60 s run) |
 | 3. Boot to title screen | Done: keyboard input reaches the title screen and main menu, sound plays. 3D title background is black (compute shaders with SUST and bindless texture handles not translated yet) |
-| 4. Playable at 30 fps | Started: about 28 fps into the Story intro (narration and dialogue show). 3D scenes are near black: 172 pixel shaders rejected for untracked bindless texture handles, compute with SUST not translated, VP9 movies not supported |
+| 4. Playable at 30 fps | In progress: the Story intro renders its 3D scenes after patches/0003 (bindless handles across if/else and loops), about 10 fps there so far. Left: 6 TEX.B shaders with predicated handles, compute with SUST, VP9 movies, the overexposed look |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
 | 7. Polish and release tooling | Not started |

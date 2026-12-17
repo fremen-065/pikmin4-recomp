@@ -18,7 +18,7 @@ $dl = Join-Path $tools "downloads"
 function Get-Zip($url, $name, $dest) {
   New-Item -ItemType Directory -Force $dl, $dest | Out-Null
   $zip = Join-Path $dl $name
-  if (-not (Test-Path $zip)) { Write-Host "Downloading $url"; Invoke-WebRequest $url -OutFile $zip -UseBasicParsing }
+  if (-not (Test-Path $zip)) { Write-Host "Downloading $url"; Invoke-WebRequest $url -OutFile "$zip.part" -UseBasicParsing; Move-Item "$zip.part" $zip }  # .part: an interrupted download is not reused
   Expand-Archive -Force $zip $dest
 }
 
