@@ -9,7 +9,7 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | 0. Scaffold, guardrails, base chosen | Done |
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
 | 2. First recompile | Done: 785 C files, GCC -O3 ~70 min, 651 MB code DLL |
-| 3. Boot to title screen | In progress: 12 frames drawn, crash at 44.7 s (bad pointer after thread start); 24,651 missed functions fed back as hints |
+| 3. Boot to title screen | In progress: Vulkan renderer fixes the AMD OpenGL stall; runs steadily but crawls (~0.5 fps) on a loading screen, a game thread polls in a loop |
 | 4. Playable at 30 fps | Not started |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
@@ -39,6 +39,11 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 Cost of the choice: AGPL. Our own code is AGPL-3.0 too, and any public build must keep the SwitchRECOMP startup screen
 and credit. For a private repo that changes nothing. LAS/EoW remain the reference for NVN-level fixes if we ever
 need an HLE fast path.
+
+## Renderer
+
+Use SwitchRECOMP's Vulkan renderer (`renderer=vulkan_native`). On AMD (RX 9060 XT) the OpenGL path hangs inside the
+driver about 10 s in. An exe built with the Vulkan renderer is GPL-3.0: anyone given the exe must be offered the source.
 
 ## UE4-specific risks
 
