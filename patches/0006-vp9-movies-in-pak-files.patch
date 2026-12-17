@@ -1,0 +1,109 @@
+diff --git a/runtime/host1x.c b/runtime/host1x.c
+index 771a44f..992d192 100644
+--- a/runtime/host1x.c
++++ b/runtime/host1x.c
+@@ -37,6 +37,63 @@ void vp9_note_file(const char* path){
+   g_v9_recent[0]=path; pm_unlock(&g_hlk);
+   if(getenv("SWR_TRACE_VP9")) LOG("vp9 note: game opened %s\n",path);
+ }
++
++/* pikmin4-recomp patch: WebM movies stored inside Unreal .pak files. The game never opens a .webm, it reads the movie's
++   bytes out of the pak, so each pak is indexed once for embedded WebM files (EBML header with DocType "webm"; the
++   offsets are cached in vp9_pak_index.txt beside the executable's working folder) and a read that touches one notes
++   it under the name "<pak>|<offset>|<length>", which v9_load reads as that part of the pak. */
++typedef struct { u64 off, len; char* name; } V9Emb;
++typedef struct { const char* path; V9Emb* e; u32 n; } V9Pak;
++static V9Pak g_v9pak[8]; static u32 g_v9npak;
++static u64 v9e_vint(const u8* p, const u8* e, int* l){
++  if(p>=e) return ~0ull; u8 b=p[0]; int n=1; u8 m=0x80; while(n<=8 && !(b&m)){ n++; m>>=1; }
++  if(n>8 || p+n>e) return ~0ull; u64 v=b&(m-1); int ones=(v==(u64)(m-1)); for(int i=1;i<n;i++){ v=(v<<8)|p[i]; if(p[i]!=0xFF) ones=0; }
++  *l=n; return ones? ~0ull : v; }
++/* the file's length from its EBML header and Segment sizes, 0 when unknown */
++static u64 v9e_len(const u8* p, const u8* e){
++  int l; if(e-p<8) return 0; u64 hs=v9e_vint(p+4,e,&l); if(hs==~0ull) return 0; const u8* q=p+4+l+hs;
++  if(q+4>e || q[0]!=0x18 || q[1]!=0x53 || q[2]!=0x80 || q[3]!=0x67) return 0;
++  u64 ss=v9e_vint(q+4,e,&l); if(ss==~0ull) return 0; return (u64)(q-p)+4+l+ss; }
++static void v9e_add(V9Pak* P, u64 off, u64 len){
++  if(!(P->n&255)){ V9Emb* t=realloc(P->e,(P->n+256)*sizeof *t); if(!t) return; P->e=t; }
++  char* nm=malloc(strlen(P->path)+40); if(!nm) return; sprintf(nm,"%s|%llx|%llx",P->path,(unsigned long long)off,(unsigned long long)len);
++  P->e[P->n++]=(V9Emb){off,len,nm}; }
++static void v9_pak_index(V9Pak* P){
++  const char* base=strrchr(P->path,'/'); const char* b2=strrchr(P->path,'\\'); if(b2>base) base=b2; base=base? base+1 : P->path;
++  FILE* c=fopen("vp9_pak_index.txt","r"); char line[600];
++  if(c){ size_t bl=strlen(base); while(fgets(line,sizeof line,c)){ unsigned long long o,l; char* sp=strchr(line,' ');
++      if(sp && (size_t)(sp-line)==bl && !strncmp(line,base,bl) && sscanf(sp+1,"%llx %llx",&o,&l)==2) v9e_add(P,o,l); } fclose(c);
++    if(P->n){ LOG("video: %u WebM movies inside %s (from vp9_pak_index.txt)\n",P->n,base); return; } }
++  FILE* f=fopen(P->path,"rb"); if(!f) return;
++  u64 t0=plat_ns(); enum { CH=16<<20, KEEP=4096 }; u8* buf=malloc(CH+KEEP); if(!buf){ fclose(f); return; }
++  u64 pos=0; size_t have=0;   /* buf holds the file from pos */
++  for(;;){
++    size_t got=fread(buf+have,1,CH,f); size_t end=have+got; if(end<4) break;
++    size_t lim= got? end-KEEP>end? 0 : end-KEEP : end;   /* leave a tail to finish next round */
++    if(lim>end) lim=0;
++    for(size_t i=0;i<lim;i++){
++      u8* p=memchr(buf+i,0x1A,lim-i); if(!p) break; i=(size_t)(p-buf);
++      if(i+4<=end && p[1]==0x45 && p[2]==0xDF && p[3]==0xA3){
++        int w=0; for(size_t k=4;k+4<=64 && i+k+4<=end;k++) if(!memcmp(p+k,"webm",4)){ w=1; break; }
++        if(w){ u64 len=v9e_len(p,buf+end); if(len>=64 && len<=(300ull<<20)) v9e_add(P,pos+i,len); } } }
++    if(!got) break;
++    memmove(buf,buf+lim,end-lim); pos+=lim; have=end-lim; }
++  free(buf); fclose(f);
++  LOG("video: %u WebM movies inside %s (indexed in %.1f s)\n",P->n,base,(plat_ns()-t0)/1e9);
++  c=fopen("vp9_pak_index.txt","a"); if(c){ for(u32 i=0;i<P->n;i++) fprintf(c,"%s %llx %llx\n",base,(unsigned long long)P->e[i].off,(unsigned long long)P->e[i].len); fclose(c); } }
++void vp9_note_read(const char* path, u64 off, u64 n){
++  vp9_note_file(path);
++  size_t pl=path? strlen(path) : 0; if(pl<4 || strcmp(path+pl-4,".pak")) return;
++  V9Pak* P=NULL; for(u32 i=0;i<g_v9npak;i++) if(g_v9pak[i].path==path) P=&g_v9pak[i];
++  if(!P){ if(g_v9npak>=8) return; P=&g_v9pak[g_v9npak++]; P->path=path; v9_pak_index(P); }
++  if(!P->n) return;
++  int lo=0, hi=(int)P->n-1, k=-1; while(lo<=hi){ int m=(lo+hi)/2; if(P->e[m].off<=off){ k=m; lo=m+1; } else hi=m-1; }
++  if(k<0) k=0;
++  for(int c=0;k<(int)P->n && c<4;k++){ V9Emb* E=&P->e[k]; if(E->off>=off+n) break;
++    if(E->off+E->len>off){ c++; if(g_v9_recent[0]!=E->name){ h_init(); pm_lock(&g_hlk);
++        int j=0; for(;j<V9_FILES-1;j++) if(g_v9_recent[j]==E->name || !g_v9_recent[j]) break;
++        for(;j>0;j--) g_v9_recent[j]=g_v9_recent[j-1];
++        g_v9_recent[0]=E->name; pm_unlock(&g_hlk); } } } }
+ #endif
+ 
+ static u32 iova_map(u32 h){
+diff --git a/runtime/svc_fs.c b/runtime/svc_fs.c
+index 7387aa0..00ce569 100644
+--- a/runtime/svc_fs.c
++++ b/runtime/svc_fs.c
+@@ -147,7 +147,8 @@ int romfs_read(u64 off, void* dst, u64 size){
+       u64 nx= k+1<nrfiles? rfiles[k+1].off : rtotal; u64 n=nx>off? nx-off : size; if(n>size) n=size; if(!n) n=size; memset(d,0,n); d+=n; off+=n; size-=n; continue; }
+     u64 n=f->off+f->size-off; if(n>size) n=size;
+ #ifdef SWR_HAVE_VP9
+-    { extern void vp9_note_file(const char* path); vp9_note_file(f->path); }
++    /* pikmin4-recomp patch: the read's range too, for WebM movies inside .pak files */
++    { extern void vp9_note_read(const char* path, u64 off, u64 n); vp9_note_read(f->path, off-f->off, n); }
+ #endif
+     if(!f->logged){ f->logged=1; LOG("romfs: %s (%.1f KB)\n",f->path+g_romdir_len,(double)f->size/1024.0); }
+     FILE* fp=rf_open(f->path);
+diff --git a/runtime/vp9video.inc b/runtime/vp9video.inc
+index b0ecd30..7a45a77 100644
+--- a/runtime/vp9video.inc
++++ b/runtime/vp9video.inc
+@@ -156,8 +156,20 @@ static V9Vid* v9_load(const char* path){
+   V9Vid* V=NULL; for(int i=0;i<V9N;i++){ if(!g_v9[i].path){ V=&g_v9[i]; break; } }
+   if(!V){ V=&g_v9[0]; for(int i=1;i<V9N;i++) if(g_v9[i].used<V->used) V=&g_v9[i]; if(V==g_v9act) g_v9act=NULL; v9_unbind_video(V); v9_free(V); }
+   V->path=path; V->cur=V->dec_cur=V->last_visible=-1; V->used=++g_v9clk;
+-  FILE* f=fopen(path,"rb"); if(!f){ LOG("video: cannot open %s\n",path); return V; }
+-  fseek(f,0,SEEK_END); long len=ftell(f); fseek(f,0,SEEK_SET);
++  /* pikmin4-recomp patch: "<pak>|<offset>|<length>" is a WebM file inside a pak (vp9_note_read) */
++  const char* bar=strchr(path,'|'); char real[512]; unsigned long long eoff=0, elen=0;
++  if(bar && (size_t)(bar-path)<sizeof real && sscanf(bar+1,"%llx|%llx",&eoff,&elen)==2){ memcpy(real,path,bar-path); real[bar-path]=0; }
++  else { bar=NULL; snprintf(real,sizeof real,"%s",path); }
++  FILE* f=fopen(real,"rb"); if(!f){ LOG("video: cannot open %s\n",path); return V; }
++  long len;
++  if(bar){ len=(long)elen; 
++#ifdef _WIN32
++    if(_fseeki64(f,(long long)eoff,SEEK_SET)){ fclose(f); return V; }
++#else
++    if(fseeko(f,(off_t)eoff,SEEK_SET)){ fclose(f); return V; }
++#endif
++   }
++  else { fseek(f,0,SEEK_END); len=ftell(f); fseek(f,0,SEEK_SET); }
+   if(len<64 || len>(300l<<20)){ fclose(f); return V; }
+   V->data=malloc((size_t)len); if(!V->data || fread(V->data,1,(size_t)len,f)!=(size_t)len){ fclose(f); free(V->data); V->data=NULL; return V; } fclose(f);
+   V->dlen=(u64)len;

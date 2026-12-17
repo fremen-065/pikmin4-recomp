@@ -10,7 +10,7 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
 | 2. First recompile | Done (3 passes with run-time hints; 0 functions left to the interpreter in a 60 s run) |
 | 3. Boot to title screen | Done: keyboard input reaches the title screen and main menu, sound plays. 3D title background is black (compute shaders with SUST and bindless texture handles not translated yet) |
-| 4. Playable at 30 fps | In progress: the Story intro plays through to the first controllable tutorial scene (recompile #6, 4 functions still interpreted). patches/0003 and 0005 track bindless texture handles across control flow and predicates, patches/0004 adds compute stores to 3D surfaces: no draw or compute dispatch is skipped in that run. About 27 fps over a 5-minute run. Left: the hazy/overexposed look, VP9 movies, gameplay past the tutorial |
+| 4. Playable at 30 fps | In progress: the Story intro plays through to the first controllable tutorial scene (recompile #6, 4 functions still interpreted). patches/0003 and 0005 track bindless texture handles across control flow and predicates, patches/0004 adds compute stores to 3D surfaces: no draw or compute dispatch is skipped in that run. patches/0006 plays the VP9 movies, which sit inside the .pak (506 WebM files), with libvpx 1.15.2 from scripts/build-runtime.ps1: the title screen movie shows. About 27 fps over a 5-minute run. Left: the hazy/overexposed look in 3D, gameplay past the tutorial |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
 | 7. Polish and release tooling | Not started |
@@ -88,7 +88,7 @@ Expected order of blockers:
    `am`/`appletOE` (focus, performance mode), `account`, `friends`/`prepo` (stub), `ssl`/`nifm` (offline).
 3. **GPU:** missing Maxwell methods or texture formats (ASTC is common in UE4 Switch games and must decode on the
    GPU or CPU), compute dispatches, and render-target formats.
-4. **Audio and video:** UE4 movies (likely H.264 via `nvdec`) and Opus/ADPCM audio.
+4. **Audio and video:** UE4 movies are VP9 WebM files inside the .pak, decoded with libvpx (patches/0006); Opus/ADPCM audio.
 
 Milestones: logo, title screen, a save loads, first day plays through.
 

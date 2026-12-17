@@ -2,6 +2,7 @@
 #   - runtime\snxvk\libsnxvk.a : the Vulkan renderer (renderer=vulkan_native). GPL-3.0: a runtime built with it is a
 #     GPL-3.0 work (see external\SwitchRECOMP\runtime\snxvk\README.txt).
 #   - runtime\opus\win\libopus.a : libopus 1.5.2 (BSD-3) for the hwopus service; without it Opus audio is silent.
+#   - runtime\vp9\win\libvpx.a   : libvpx 1.15.2 (BSD-3), the VP9 decoder for the game's movies; without it they stay black.
 # Usage (PowerShell, from the repo root):  .\scripts\build-runtime.ps1 [-Python python] [-Cc C:\path\to\gcc.exe] [-Force]
 # Downloads, once, the official sources the renderer's build_lib.py expects into runtime\snxvk\deps
 # (Vulkan-Headers 1.4.365, volk 1.4.363, VulkanMemoryAllocator 3.4.0), glslang 16.6.0 into tools\glslang, and the
@@ -74,9 +75,48 @@ if ($Force -or -not (Test-Path $opusLib)) {
   Copy-Item "$obld\libopus.a" $opusLib -Force
 }
 
+# libvpx (BSD-3) for VP9 movies: the VP9 decoder only, as runtime\vp9\win\README.md configures it. 1.15.2 rather than
+# that README's 1.14.0 because it carries the upstream fixes for the CVEs Ubuntu patched there. Needs Git for Windows'
+# bash (configure is a shell script, plus perl) and WinLibs' mingw32-make and nasm.
+$vpxLib = Join-Path $sr "runtime\vp9\win\libvpx.a"
+if ($Force -or -not (Test-Path $vpxLib)) {
+  New-Item -ItemType Directory -Force $dl, (Join-Path $tools "src") | Out-Null
+  $vtgz = Join-Path $dl "libvpx-1.15.2.tar.gz"
+  if (-not (Test-Path $vtgz)) {
+    Invoke-WebRequest "https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz" -OutFile "$vtgz.part" -UseBasicParsing
+    Move-Item "$vtgz.part" $vtgz }
+  if ((Get-FileHash $vtgz).Hash -ne "26FCD3DB88045DEE380E581862A6EF106F49B74B6396EE95C2993A260B4636AA") {
+    Remove-Item $vtgz; throw "libvpx-1.15.2.tar.gz checksum mismatch" }
+  $gitBash = Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)) "usr\bin\bash.exe"
+  if (-not (Test-Path $gitBash)) { $gitBash = "C:\Program Files\Git\usr\bin\bash.exe" }
+  if (-not (Test-Path $gitBash)) { throw "libvpx needs Git for Windows' bash.exe" }
+  $ccDir = (Split-Path -Parent (Get-Command $Cc).Source) -replace '\\', '/'
+  $tsrc = (Join-Path $tools "src") -replace '\\', '/'
+  $vsh = @"
+set -e
+export PATH="/usr/bin:`$PATH"
+export PATH="`$(cygpath -u '$ccDir'):`$PATH"
+cd "`$(cygpath -u '$tsrc')"
+[ -d libvpx-1.15.2 ] || tar -xzf ../downloads/libvpx-1.15.2.tar.gz --force-local
+rm -rf vpx-build && mkdir vpx-build && cd vpx-build
+../libvpx-1.15.2/configure --target=x86_64-win64-gcc --enable-static --disable-shared --disable-vp8 \
+  --disable-vp9-encoder --enable-vp9-decoder --disable-examples --disable-tools --disable-docs \
+  --disable-unit-tests --disable-multithread --as=nasm > configure.log
+mingw32-make SHELL=/usr/bin/sh -j8 libvpx.a > make.log 2>&1
+"@
+  $ErrorActionPreference = "Continue"
+  $vshFile = Join-Path $tools "src\build-libvpx.sh"   # a file, not a pipe: PowerShell would prefix a BOM
+  [IO.File]::WriteAllText($vshFile, ($vsh -replace "`r", ""), (New-Object Text.UTF8Encoding($false)))
+  & $gitBash $vshFile
+  $code = $LASTEXITCODE; $ErrorActionPreference = "Stop"
+  $built = Join-Path $tools "src\vpx-build\libvpx.a"
+  if ($code -ne 0 -or -not (Test-Path $built)) { throw "libvpx build failed ($code), see tools\src\vpx-build\make.log" }
+  Copy-Item $built $vpxLib -Force
+}
+
 # The recompiler reuses bin\runtime_win64_win32.exe when it exists, so rebuild it now that the library is there.
 $ErrorActionPreference = "Continue"
 & $Python -I (Join-Path $sr "switchrecomp.py") --build-runtime --target win64 --backend win32 --cc $Cc
 $code = $LASTEXITCODE; $ErrorActionPreference = "Stop"
 if ($code -ne 0) { throw "runtime build failed ($code)" }
-Write-Host "Runtime with the Vulkan renderer and Opus: $sr\bin\runtime_win64_win32.exe"
+Write-Host "Runtime with the Vulkan renderer, Opus and VP9: $sr\bin\runtime_win64_win32.exe"
