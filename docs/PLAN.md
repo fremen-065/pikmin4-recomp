@@ -1,0 +1,120 @@
+# Pikmin 4 Recomp: plan
+
+Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps, with adjustable internal resolution.
+
+## Status
+
+| Phase | Status |
+| --- | --- |
+| 0. Scaffold, guardrails, base chosen | Done |
+| 1. Extraction on the owner's PC | Waiting on owner's dump, keys and PC access |
+| 2. First recompile | Not started |
+| 3. Boot to title screen | Not started |
+| 4. Playable at 30 fps | Not started |
+| 5. Adjustable resolution | Not started |
+| 6. 60 fps | Not started |
+| 7. Polish and release tooling | Not started |
+
+## Choosing the base
+
+| | SwitchRECOMP (MZ Labs) | LAS Recomp (Peiikai) | EoWRecomp |
+| --- | --- | --- | --- |
+| License | AGPL-3.0 + attribution terms (startup screen, NOTICE, credit). Vulkan renderer GPL-3.0 | MIT | MIT |
+| Scope | Generic: takes any game's `exefs/` + `romfs/` | Built for Link's Awakening | Fork of LAS, tuned to EoW (title ID, SDK 16.2, RomFS format) |
+| Graphics | Emulates the Maxwell GPU below NVN (OpenGL; Vulkan renderer ported from yuzu/Eden) | NVN reimplemented on Vulkan (HLE) | Same as LAS |
+| Built-in options | `resolution` scale 0.25 to 4, `fps_limit`, docked mode, shadows, LSFG | Per-game | Per-game |
+
+**Decision: SwitchRECOMP, as a git submodule.** Two reasons:
+
+1. **Unreal Engine 4 favours a generic, low-level base.** Pikmin 4 runs on UE4 (Nintendo's second UE title, per
+   [GamingBolt](https://gamingbolt.com/pikmin-4-is-built-on-unreal-engine) and
+   [VGC](https://videogameschronicle.com/news/pikmin-4-will-seemingly-be-nintendos-second-unreal-engine-title)).
+   UE4's NVN RHI, its job system and its shader pipeline are nothing like Nintendo's in-house Zelda engines. LAS/EoW
+   reimplement NVN at the API level, tuned to what those games call. SwitchRECOMP lets the game's own NVN driver code
+   (in the SDK module) run as recompiled code and catches the result at the GPU command level, so it does not care
+   which engine is on top. That is the same reason yuzu-era emulators run UE4 titles without per-engine work.
+2. **The two features the maintainer wants already exist in it:** an internal resolution scale and a frame limiter, with a
+   yuzu-derived Vulkan renderer that brought yuzu's resolution scaler with it.
+
+Cost of the choice: AGPL. Our own code is AGPL-3.0 too, and any public build must keep the SwitchRECOMP startup screen
+and credit. For a private repo that changes nothing. LAS/EoW remain the reference for NVN-level fixes if we ever
+need an HLE fast path.
+
+## UE4-specific risks
+
+- **Binary size.** A UE4 `main` is typically 80 to 150 MB of code (several times the Zelda titles). Expect a long
+  first GCC compile (tens of minutes to hours) and a large `_code.dll`. Use TCC for fast iteration, GCC `-O3` for play.
+- **Threads.** UE4 runs a game thread, render thread, RHI thread and a task-graph worker pool. Atomics, condition
+  variables and `svcWaitForAddress`/`svcSignalToAddress` must be exact, or it deadlocks at boot.
+- **Shaders.** UE4 ships precompiled NVN shader binaries in its pak files. The runtime translates Maxwell shaders as
+  they are first used, so the first play-through stutters until the shader cache warms up.
+- **Pak files and I/O.** UE4 streams from large `.pak` files with async I/O. Slow or wrong `fsp-srv` reads show up as
+  hangs, not crashes.
+- **Frame-rate coupling.** UE4 uses a variable delta time, which helps 60 fps, but Nintendo's game code may have its
+  own 30 Hz assumptions (Pikmin AI tick, physics substeps, UI tweens, cutscene timing).
+
+## Phase 1: extraction (on the maintainer's PC)
+
+1. Dump the game card or eShop copy plus its latest update from the maintainer's own console, and `prod.keys` (and
+   `title.keys` for eShop) from the same console. That is the maintainer's step; the repo does not document it.
+2. `.\scripts\extract.ps1 -Keys ... -Base ... -Update ...` with hactoolnet. Output: `game\exefs` (`main`, `rtld`,
+   `sdk`, `subsdk*`, `main.npdm`) and `game\romfs`.
+3. Record the **game version** and the SHA-256 of `exefs\main` in this doc. Every patch targets one exact version.
+
+## Phase 2: recompile
+
+1. `.\scripts\build.ps1 -Cc tcc` first for speed, then `-Cc gcc`.
+2. Expected trouble: function discovery and jump tables in a UE4-sized binary, C++ exception tables, indirect
+   calls through vtables. Fix in the recompiler, or record function boundaries in a per-game config.
+3. Output stays in `build\` (ignored). Only logs and our fixes come back to the repo.
+
+## Phase 3: boot (most of the work)
+
+Loop: run, read `Pikmin4.log` and the F5 trace, find the first failing service call or crash, fix, repeat.
+Expected order of blockers:
+
+1. **Kernel and memory:** heap size from `main.npdm`, TLS, thread priorities and core masks for UE4's pools.
+2. **Services:** `fsp-srv` (romfs, save data, pak streaming), `set`/`set:sys` (language, region), `hid`
+   (controllers, Joy-Con pairs), `audren`/`audout` (UE4 audio mixer), `nvdrv`/`nvservices`, `vi` (display, vsync),
+   `am`/`appletOE` (focus, performance mode), `account`, `friends`/`prepo` (stub), `ssl`/`nifm` (offline).
+3. **GPU:** missing Maxwell methods or texture formats (ASTC is common in UE4 Switch games and must decode on the
+   GPU or CPU), compute dispatches, and render-target formats.
+4. **Audio and video:** UE4 movies (likely H.264 via `nvdec`) and Opus/ADPCM audio.
+
+Milestones: logo, title screen, a save loads, first day plays through.
+
+## Phase 4: playable at 30 fps
+
+Fix rendering errors and crashes found while playing. Build a shader cache. Measure CPU time per frame on the game
+thread to see how much headroom 60 fps has.
+
+## Phase 5: adjustable resolution
+
+- The runtime already scales internal render targets (`resolution=` 0.25 to 4). Validate that UE4's post-process
+  chain (TAA, bloom, depth of field, the tilt-shift look) scales cleanly and nothing is sampled at the wrong size.
+- Pikmin 4 uses **dynamic resolution** on Switch. Patch the game's dynamic-resolution controller to stay at its
+  maximum (or a chosen target) so the scale factor multiplies a fixed base, not a moving one.
+- Extras: an output resolution and aspect-ratio option (ultrawide needs UE4 FOV and UI anchoring work), and
+  anisotropic filtering and LOD bias overrides.
+
+## Phase 6: 60 fps
+
+1. Find the frame cap. Emulator 60 fps patches for Pikmin 4 exist (for example the yuzu/Ryujinx cheats covered by
+   [Wccftech](https://wccftech.com/pimin-4-60-fps-yuzu/)). They show where the game sets its target frame rate or
+   swap interval. Re-derive the address ourselves for our game version; write it as a hook in `patches/fps60/`.
+2. Turn off the runtime's 60 fps limit only for testing above 60; default stays at 60.
+3. Hunt down 30 Hz assumptions: Pikmin movement and throw arcs, onion and day-timer speed, physics substeps,
+   animation playback, UI and cutscene timing, audio sync. Compare each against a 30 fps run side by side.
+4. Consider an optional higher cap (120/144) once 60 is correct.
+
+## Phase 7: polish
+
+Keyboard and mouse bindings, a settings file or small menu for resolution and fps, save location under
+`%APPDATA%`, a one-click build for other owners of the game (still bring-your-own-dump), and release notes that
+keep the SwitchRecomp credit.
+
+## How the work runs
+
+- Claude works in this repo (scripts, patches, runtime fixes) and drives builds and test runs on the maintainer's Windows PC
+  through Remote Control. The dump and keys never leave that PC.
+- The maintainer tests by playing, sends logs and screenshots, and decides on features.

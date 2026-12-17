@@ -1,0 +1,71 @@
+# ============================================================
+# NEVER COMMIT NINTENDO CODE, ASSETS OR KEYS.
+# Everything below stays on your own PC only.
+# ============================================================
+
+# Keys
+*.keys
+prod.keys
+title.keys
+dev.keys
+keys.txt
+*.key
+
+# Dumps and containers
+*.nsp
+*.nsz
+*.xci
+*.xcz
+*.nca
+*.ncz
+*.nso
+*.nro
+*.nrr
+*.npdm
+*.kip
+*.romfs
+*.exefs
+*.ticket
+*.tik
+*.cert
+
+# Extracted game folders (put your dump in game/, it is ignored)
+game/*
+!game/README.md
+exefs/
+romfs/
+control/
+*_data/
+
+# Recompiler output (generated from the game: contains Nintendo code)
+generated/
+build/
+out/
+games/
+bin/
+*_code.dll
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+
+# Runtime output, saves, logs, captures
+captures/
+saves/
+*.log
+performance.txt
+*.ini
+!config/*.ini
+
+# Local tools fetched by SwitchRECOMP's Install.bat
+python/
+gcc/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
