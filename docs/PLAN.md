@@ -9,7 +9,7 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | 0. Scaffold, guardrails, base chosen | Done |
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
 | 2. First recompile | Done (3 passes with run-time hints; 0 functions left to the interpreter in a 60 s run) |
-| 3. Boot to title screen | Reaches the first menu (demo save import prompt) on Vulkan; no input tested yet, audio output silent |
+| 3. Boot to title screen | Done: keyboard input reaches the title screen and main menu, sound plays. 3D title background is black (compute shaders with SUST and bindless texture handles not translated yet) |
 | 4. Playable at 30 fps | Started: menus run at about 30 fps after the audren/audout queue fix (patches/0002) |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
