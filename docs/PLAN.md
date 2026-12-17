@@ -8,8 +8,8 @@ Goal: Pikmin 4 (Switch 1) running as a native Windows x86-64 program, at 60 fps,
 | --- | --- |
 | 0. Scaffold, guardrails, base chosen | Done |
 | 1. Extraction on the owner's PC | Done (base 1.0.0, nstool) |
-| 2. First recompile | Waiting on build approval and GitHub sign-in on the PC |
-| 3. Boot to title screen | Not started |
+| 2. First recompile | Done: 785 C files, GCC -O3 ~70 min, 651 MB code DLL |
+| 3. Boot to title screen | In progress: 12 frames drawn, crash at 44.7 s (bad pointer after thread start); 24,651 missed functions fed back as hints |
 | 4. Playable at 30 fps | Not started |
 | 5. Adjustable resolution | Not started |
 | 6. 60 fps | Not started |
