@@ -10,7 +10,8 @@ param(
   [string]$Cc = "gcc",
   [string]$Python,
   [string]$Game,
-  [switch]$Native
+  [switch]$Native,
+  [switch]$NoVulkan   # skip the Vulkan renderer (OpenGL only; config\pikmin4.ini then needs renderer=opengl)
 )
 # The runtime (Pikmin4.exe) is compiled from external\SwitchRECOMP\runtime with the same compiler. If -Cc is tcc it
 # cannot be (TCC has no C++): build it once with gcc, or keep the Pikmin4.exe already in build\.
@@ -37,6 +38,10 @@ foreach ($p in Get-ChildItem "$root\patches" -Filter *.patch | Sort-Object Name)
     git -C $sr apply $p.FullName
     if ($LASTEXITCODE -ne 0) { throw "could not apply $($p.Name) to external\SwitchRECOMP" }
   }
+}
+# The Vulkan renderer (default in config\pikmin4.ini) needs a runtime linked with libsnxvk.a; build it once.
+if (-not $NoVulkan -and -not (Test-Path "$sr\runtime\snxvk\libsnxvk.a")) {
+  & "$PSScriptRoot\build-vulkan.ps1" -Python $Python -Cc $Cc
 }
 # -o is a name only (SwitchRECOMP strips path characters from it); the folder goes in --outdir.
 $opts = @("-I", "$sr\switchrecomp.py", $Game, "--outdir", $out, "-o", "Pikmin4", "--cc", $Cc, "-O", "3")

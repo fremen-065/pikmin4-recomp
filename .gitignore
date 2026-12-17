@@ -60,7 +60,8 @@ performance.txt
 *.ini
 !config/*.ini
 
-# Local tools fetched by SwitchRECOMP's Install.bat
+# Local tools fetched by SwitchRECOMP's Install.bat and scripts\build-vulkan.ps1
+tools/
 python/
 gcc/
 
