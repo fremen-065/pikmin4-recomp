@@ -40,6 +40,11 @@ Cost of the choice: AGPL. Our own code is AGPL-3.0 too, and any public build mus
 and credit. For a private repo that changes nothing. LAS/EoW remain the reference for NVN-level fixes if we ever
 need an HLE fast path.
 
+## Renderer
+
+Use SwitchRECOMP's Vulkan renderer (`renderer=vulkan_native`). On AMD (RX 9060 XT) the OpenGL path hangs inside the
+driver about 10 s in. An exe built with the Vulkan renderer is GPL-3.0: anyone given the exe must be offered the source.
+
 ## UE4-specific risks
 
 - **Binary size.** A UE4 `main` is typically 80 to 150 MB of code (several times the Zelda titles). Expect a long
