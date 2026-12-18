@@ -1,0 +1,38 @@
+profile=2 in the ini samples only the GPU (renderer) thread, and a sample inside the C library (memcpy, memcmp...)
+also counts for its caller, listed as +8xxxxxxx under the exe's offsets in profile.txt. profile=1 is unchanged.
+
+diff --git a/runtime/plat.c b/runtime/plat.c
+index a265e11..ee2b72d 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -285,9 +285,13 @@ static unsigned __stdcall prof_thread(void* a){ (void)a;
+   u64 start=last;
+   for(;;){ Sleep(g_pboot? 2 : 1);
+     LONG n=g_npth; if(n>256) n=256;
+-    for(LONG i=0;i<n;i++){ HANDLE h=g_pth[i]; if(!h || GetThreadId(h)==me) continue;
++    extern void* volatile g_prof_only; if(g_prof_only) n=1;   /* pikmin4-recomp patch: profile=2 samples the GPU thread alone */
++    for(LONG i=0;i<n;i++){ HANDLE h= g_prof_only? (HANDLE)g_prof_only : g_pth[i]; if(!h || GetThreadId(h)==me) continue;
+       if(SuspendThread(h)==(DWORD)-1) continue; CONTEXT cx; memset(&cx,0,sizeof cx); cx.ContextFlags=CONTEXT_CONTROL;
+-      if(GetThreadContext(h,&cx)){ ResumeThread(h); prof_note(cx.Rip); } else ResumeThread(h); }
++      if(GetThreadContext(h,&cx)){ u64 ra=0; if(g_prof_only){   /* profile=2: a sample in the C library counts for its caller too (+8xxxxxxx in profile.txt) */ HMODULE u=GetModuleHandleA("ucrtbase.dll"), hm=NULL;
++          if(u && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)(uintptr_t)cx.Rip,&hm) && hm==u) ra=*(volatile u64*)(uintptr_t)cx.Rsp; }
++        ResumeThread(h); prof_note(cx.Rip);
++        if(ra){ u64 b=(u64)(uintptr_t)GetModuleHandleA(NULL); if(ra>b && ra<b+0x10000000ull){ u32 off=((u32)(ra-b)&~0x3Fu)|0x80000000u; u32 k=(off*2654435761u)>>20; for(int t=0;t<PEXE;t++){ u32 s2=(k+t)&(PEXE-1); if(!g_pexe[s2].n || g_pexe[s2].off==off){ g_pexe[s2].off=off; g_pexe[s2].n++; break; } } } } } else ResumeThread(h); }
+     if(GetTickCount64()-last>=(g_pboot? 5000u : 10000u)){ last=GetTickCount64(); prof_write(); }
+     if(g_pboot && GetTickCount64()-start>=90000){ prof_write(); break; } }
+   return 0; }
+diff --git a/runtime/snxvk_glue.c b/runtime/snxvk_glue.c
+index 3d387a2..e1505a8 100644
+--- a/runtime/snxvk_glue.c
++++ b/runtime/snxvk_glue.c
+@@ -201,7 +201,9 @@ int g_opt_hdr, g_opt_hdr_paper=200, g_opt_hdr_peak, g_opt_aa, g_opt_sharp, g_opt
+ volatile int g_skip_prompt; volatile float g_skip_hold;
+ int fps_overlay_rects(int W, int H, int (*r)[5], int max){ (void)W; (void)H; (void)r; (void)max; return 0; }
+ int skip_prompt_rgba(u8** px, int* w, int* h, int* tw){ (void)px; (void)w; (void)h; (void)tw; return -1; }
+-void plat_prof_mark_gpu(void){}
++void* volatile g_prof_only;
++void plat_prof_mark_gpu(void){ extern int g_opt_prof; if(g_opt_prof!=2) return;   /* pikmin4-recomp patch */
++  HANDLE d=NULL; if(DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),&d,0,FALSE,DUPLICATE_SAME_ACCESS)) g_prof_only=d; }
+ int snxvk_pacing(void){ return 0; }   /* vi_show_buffer's limiter paces, as for OpenGL */
+ void snxvk_present(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
+   /* vi's crop and flip: Tomodachi Life draws 1280x720 into a 1920x1080 buffer and shows only that part */
