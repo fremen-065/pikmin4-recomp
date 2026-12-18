@@ -1,0 +1,316 @@
+gpu_resident=1 (off by default, restart to apply; turns on Windows write tracking): a storage buffer of 256 KB or
+more that a compute shader writes keeps a copy of its landed result on the GPU. While write tracking says the CPU
+hasn't written the range since it landed and no GPU-side write touched it, the next dispatch's buffer is filled from
+that copy on the GPU and its landing compares against guest memory itself, instead of two CPU copies and a zeroed
+allocation of the whole range per dispatch. Results still land in guest memory every frame. A buffer that pending
+results cover completely skips reading guest memory too. Up to 256 copies, 512 MB, least recently used replaced.
+Pikmin 4 at 60 (the maintainer's save): 97% of these buffers filled on the GPU, no CPU write met a running dispatch, the
+renderer thread 20% less busy, same picture, but the frame rate stayed ~36 fps: the limit is elsewhere.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index 6b8eaa6..a5e088d 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -205,6 +205,13 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"game_fps")) g_opt_game_fps=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"frame_stats")) g_opt_frame_stats=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"async_shaders")) g_opt_async_shaders=atoi(v);   /* pikmin4-recomp patch */
++    else if(!strcmp(k,"gpu_resident")){ if(atoi(v)==1){
++#ifdef _WIN32
++      _putenv("SNX_GPU_RESIDENT=1"); _putenv("SWR_WW=1");
++#else
++      setenv("SNX_GPU_RESIDENT","1",1); setenv("SWR_WW","1",1);
++#endif
++    } }   /* pikmin4-recomp patch: read at startup (write tracking needs it before guest memory is made) */
+     else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+     else if(!strcmp(k,"shader_thread")){ extern int g_opt_shader_thread; g_opt_shader_thread=atoi(v); }
+     else if(!strcmp(k,"driver_exclusive")){ g_opt_drv_excl= !strcmp(v,"auto")? -1 : atoi(v); }
+@@ -261,6 +268,7 @@ static const IniOpt INI_PERF[]={
+   {"fps_limit","1","1 = 60 FPS, 30 = cap displayed frames at 30 while the game keeps its 60 Hz update rate, 0 = unlimited. F4 toggles between 60 and unlimited"},
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
+   {"async_shaders","1","Vulkan: 1 = while a new shader is compiled for the first time its draws are skipped (an effect shows a few\n;   frames late, no freeze), 0 = wait for it (the game stops up to ~2 s). Compiled shaders are kept for later runs"},
++  {"gpu_resident","0","Experimental (restart to apply): 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
+   {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+diff --git a/runtime/snxvk/src/nx/gpu/vk/buffer.c b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+index 0089917..8566c02 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -181,6 +181,8 @@ typedef struct GfxOut {
+        guest memory without them until each lands (out_rebase) */
+     int composed;
+     u32 wseen; /* the write tracking clock before org was read (vk_ww_now): copyable_span skips comparing pages since */
++    int res;       /* pikmin4-recomp patch: 1 + its resident copy's index (gpu_resident), 0 none */
++    int org_guest; /* org is guest memory itself: the buffer was filled from its resident copy on the GPU */
+     struct GfxOut* next;
+ } GfxOut;
+ static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
+@@ -207,9 +209,11 @@ static VkAccessFlags2 out_access(void) {
+            (g_vk.has_xfb ? VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT : 0);
+ }
+ /* an output with its page lists and its original bytes after it, in one block */
+-static GfxOut* gfx_out_new(u32 npages, u32 len) {
+-    GfxOut* o = calloc(1, sizeof *o + 2 * (size_t)npages * sizeof *o->pages + len);
++static GfxOut* gfx_out_new_z(u32 npages, u32 len, int zero_org) {
++    size_t head = sizeof(GfxOut) + 2 * (size_t)npages * sizeof(u64);
++    GfxOut* o = zero_org ? calloc(1, head + len) : malloc(head + len);
+     if (!o) return NULL;
++    if (!zero_org) memset(o, 0, head);
+     o->pages = (u64*)(o + 1);
+     o->vmap = o->pages + npages;
+     o->npages = npages;
+@@ -217,6 +221,96 @@ static GfxOut* gfx_out_new(u32 npages, u32 len) {
+     o->wseen = vk_ww_now(); /* before its caller reads org: a write in between only makes copyable_span compare */
+     return o;
+ }
++static GfxOut* gfx_out_new(u32 npages, u32 len) { return gfx_out_new_z(npages, len, 1); }
++/* pikmin4-recomp patch: gpu_resident=1. A big storage buffer a dispatch writes every frame (Pikmin 4: ~1.7 MB, a few
++   times a frame) was copied from guest memory into a staging buffer each time, its original bytes kept beside it:
++   two copies and a zeroed allocation of the whole range per dispatch on the GPU thread. Its landed result is also
++   kept on the GPU (a copy recorded at submit, vk_buf_host_barrier), and while write tracking says the CPU hasn't
++   written the range since it landed and no GPU-side write touched it, the next dispatch's buffer is filled from that
++   copy on the GPU and compared at landing against guest memory itself. Results still land in guest memory every
++   frame, as before (the CPU may read them). A CPU write to the range while the dispatch runs is counted (it would be
++   lost where the shader's result differs) */
++typedef struct {
++    u64 gva;
++    u32 len, wseen;
++    u64 gw;
++    u8* host;
++    VkBuffer buf;
++    VmaAllocation mem;
++    int state; /* 0 not valid, 1 a result is being copied in, 2 holds guest memory's bytes as of wseen/gw */
++    u32 busy;  /* pending results that will copy into it */
++    u64 used;  /* vk_frame_id when last used: the least recently used one is replaced */
++} Res;
++#define RES_N     256
++#define RES_MIN   (256u << 10)
++#define RES_BYTES (512ull << 20)
++static Res g_res[RES_N];
++static u64 g_res_bytes;
++static u64 g_res_hits, g_res_miss, g_res_conflicts, g_res_covered, g_res_t;
++static int res_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("SNX_GPU_RESIDENT");
++        on = e && *e == '1';
++        if (on) LOG("vulkan: gpu_resident: big storage results stay on the GPU between frames\n");
++    }
++    return on;
++}
++static int vk_ww_ready(void);
++static int res_absorb(u8* host, u64 len, u32* wseen);
++static int res_index(u64 gva, u32 len, int create) {
++    int free_i = -1, old = -1;
++    for (int i = 0; i < RES_N; i++) {
++        if (g_res[i].buf && g_res[i].gva == gva && g_res[i].len == len) {
++            g_res[i].used = vk_frame_id();
++            return i;
++        }
++        if (!g_res[i].buf && free_i < 0) free_i = i;
++        if (g_res[i].buf && !g_res[i].busy && g_res[i].state != 1 && (old < 0 || g_res[i].used < g_res[old].used)) old = i;
++    }
++    if (!create || !vk_ww_ready()) return -1;
++    /* full, or over its memory: the least recently used one no pending result copies into goes (its buffer
++       destroyed once the frames that may read it are done) */
++    while ((free_i < 0 || g_res_bytes + len > RES_BYTES) && old >= 0) {
++        Res* e = &g_res[old];
++        vk_defer_buffer(e->buf, e->mem);
++        g_res_bytes -= e->len;
++        memset(e, 0, sizeof *e);
++        if (free_i < 0) free_i = old;
++        old = -1;
++        for (int i = 0; i < RES_N; i++)
++            if (g_res[i].buf && !g_res[i].busy && g_res[i].state != 1 && (old < 0 || g_res[i].used < g_res[old].used)) old = i;
++    }
++    if (free_i < 0 || g_res_bytes + len > RES_BYTES) return -1;
++    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++                              .size = len,
++                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
++    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    Res* r = &g_res[free_i];
++    if (vmaCreateBuffer(g_vk.vma, &bci, &aci, &r->buf, &r->mem, NULL) != VK_SUCCESS) {
++        r->buf = VK_NULL_HANDLE;
++        return -1;
++    }
++    r->gva = gva;
++    r->len = len;
++    r->state = 0;
++    r->busy = 0;
++    r->used = vk_frame_id();
++    g_res_bytes += len;
++    return free_i;
++}
++static void res_stats(void) {
++    u64 now = plat_ns();
++    if (now - g_res_t < 10000000000ull) return;
++    g_res_t = now;
++    if (g_res_hits | g_res_miss | g_res_conflicts | g_res_covered)
++        LOG("vulkan: gpu_resident: %llu storage buffers filled from their copy on the GPU, %llu all from pending results, "
++            "%llu from guest memory; %llu CPU writes met a running dispatch's buffer\n",
++            (unsigned long long)g_res_hits, (unsigned long long)g_res_covered, (unsigned long long)g_res_miss,
++            (unsigned long long)g_res_conflicts);
++    g_res_hits = g_res_miss = g_res_covered = 0;
++}
+ static int page_cmp(const void* a, const void* b);
+ /* o's page lists for its range at gva, as the GMMU maps it now */
+ static void out_map(GfxOut* o, u64 gva) {
+@@ -278,6 +372,7 @@ void vk_buf_writable_abort(void) {
+     while (g_prep) {
+         GfxOut* o = g_prep;
+         g_prep = o->next;
++        if (o->res) g_res[o->res - 1].busy--; /* pikmin4-recomp patch (gpu_resident) */
+         free(o);
+     }
+     g_prep_tail = NULL;
+@@ -455,7 +550,21 @@ void vk_buf_frame_done(u64 frame) {
+                 fatal("Could not invalidate a graphics storage buffer after its frame completed");
+             invalidated = o->mem;
+         }
++        Res* r = o->res ? &g_res[o->res - 1] : NULL;
++        u8* host = r ? gmem_ptr(o->addr, o->size) : NULL;
++        if (o->org_guest && host && vk_written_since(host, o->size, o->wseen) != 0) {
++            if (!g_res_conflicts++) WARN("vulkan: gpu_resident: the CPU wrote a buffer while its dispatch ran\n");
++        }
+         vk_write_changed(o->addr, o->ptr, o->org, o->size);
++        if (r) r->busy--;
++        if (r && r->state == 1) { /* its copy on the GPU holds guest memory's bytes now */
++            r->state = 0;
++            if (host && res_absorb(host, o->size, &r->wseen)) {
++                r->gw = gpu_mem_generation();
++                r->host = host;
++                r->state = 2;
++            }
++        }
+         out_pages(o, -1);
+         out_rebase_later(o, done);
+         if (copy_stats_on()) {
+@@ -502,6 +611,13 @@ void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
+         o->mem = mem;
+     }
+     if (n) rec_CmdCopyBuffer(cb, src, dst, n, regions);
++    for (GfxOut* o = first; o; o = o->next) /* pikmin4-recomp patch: gpu_resident's copies of the results */
++        if (o->frame == frame && o->res) {
++            Res* r = &g_res[o->res - 1];
++            VkBufferCopy rc = {.srcOffset = o->off, .dstOffset = 0, .size = o->size};
++            rec_CmdCopyBuffer(cb, o->buf, r->buf, 1, &rc);
++            r->state = 1;
++        }
+     b.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
+     b.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+     b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+@@ -836,6 +952,38 @@ static void overlay_span(void* user, u64 at, u64 from, u64 n) {
+     v->from = from;
+     if (!cover_take(v->cov, at, at + n, overlay_part, v)) overlay_part(v, at, at + n);
+ }
++/* pikmin4-recomp patch (gpu_resident): whether the pending results cover every byte of [gva, gva + len), as
++   gfx_overlay would walk them. Then a composed binding's guest bytes aren't needed: the overlay overwrites all of
++   its buffer, and each result's bytes are copied into its org as the result lands (out_rebase) before it lands */
++static void dry_part(void* user, u64 a, u64 b) { (void)user, (void)a, (void)b; }
++typedef struct {
++    Covered* cov;
++    int ok;
++} DryCover;
++static void dry_span(void* user, u64 at, u64 from, u64 n) {
++    DryCover* d = user;
++    (void)from;
++    if (!cover_take(d->cov, at, at + n, dry_part, NULL)) d->ok = 0;
++}
++static int out_cover_all(u64 gva, u64 len) {
++    Covered cov;
++    GfxOut *nlocal[64], **newest;
++    u32 n = 0;
++    u64 local[16], *rmap = range_map(gva, len, local);
++    if (!rmap) return 0;
++    if (!(newest = out_newest_first(nlocal, 64, &n))) {
++        if (rmap != local) free(rmap);
++        return 0;
++    }
++    cover_init(&cov, len);
++    DryCover d = {&cov, 1};
++    for (u32 i = 0; i < n && d.ok && !cover_full(&cov); i++) out_spans(newest[i], gva, len, rmap, dry_span, &d);
++    int all = d.ok && cover_full(&cov);
++    cover_free(&cov);
++    if (newest != nlocal) free(newest);
++    if (rmap != local) free(rmap);
++    return all;
++}
+ /* copies the pending results' bytes in [gva, gva + len), through any GPU address, into dst at dst_off, which holds
+    guest memory's bytes (after gfx_gpu_src said they can be): each byte from the newest result over it */
+ static void gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off) {
+@@ -1081,6 +1229,21 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
+     return 0;
+ }
+ u32 vk_ww_now(void) { return g_wclock; }
++/* pikmin4-recomp patch (gpu_resident): write tracking is on, trying it the first time */
++static int vk_ww_ready(void) {
++    if (g_ww < 0) vk_written_since(g_mem, 4096, 0);
++    return g_ww > 0;
++}
++/* the range's pages just written by landing are taken as written now, so *wseen after them sees only later writes */
++static int res_absorb(u8* host, u64 len, u32* wseen) {
++    if (g_ww <= 0 || g_wclock >= UINT32_MAX - 1) return 0;
++    u8* a = (u8*)((uintptr_t)host & ~(uintptr_t)4095);
++    u64 n = ((u64)(host - a) + len + 4095) & ~4095ull;
++    g_wclock++;
++    if (plat_ww_scan(a, n, ww_mark) < 0) return 0;
++    *wseen = g_wclock;
++    return 1;
++}
+ 
+ static u8* g_tmp;
+ static u64 g_tmp_cap;
+@@ -1129,9 +1292,33 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+         }
+     int pending = gfx_gpu_src(gva, len, buf, off, 1);
+     if (pending == 1) return 1;
+-    o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), len);
++    int ri = -1, from_res = 0;
++    u8* rhost = NULL;
++    if (!pending && len >= RES_MIN && res_on()) { /* pikmin4-recomp patch: gpu_resident */
++        ri = res_index(gva, len, 1);
++        Res* r = ri >= 0 ? &g_res[ri] : NULL;
++        rhost = r ? gmem_ptr(gva, len) : NULL;
++        if (r && r->state == 2 && rhost && rhost == r->host && vk_written_since(rhost, len, r->wseen) == 0 &&
++            !gpu_mem_dirty_since(r->gw, gva, len))
++            from_res = 1;
++        if (r) from_res ? g_res_hits++ : g_res_miss++;
++    }
++    int covered = pending == 2 && len >= RES_MIN && res_on() && out_cover_all(gva, len);
++    if (covered)
++        g_res_covered++;
++    else if (pending == 2 && len >= RES_MIN && res_on())
++        g_res_miss++;
++    if (len >= RES_MIN && res_on()) res_stats();
++    o = gfx_out_new_z((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), from_res ? 0 : len, !covered);
+     if (!o) return 0;
+-    if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
++    o->res = ri + 1;
++    if (ri >= 0) g_res[ri].busy++;
++    if (from_res) {
++        o->org = rhost;
++        o->org_guest = 1;
++    } else if (covered) { /* pikmin4-recomp patch: every byte comes from pending results, on the GPU and into org */
++        o->composed = 1;
++    } else if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
+         read_untracked(gva, o->org, len);
+         o->composed = 1;
+     } else {
+@@ -1150,7 +1337,14 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
+         free(o);
+         return 0;
+     }
+-    memcpy(o->ptr, o->org, len);
++    if (from_res) {
++        CopyBatch c;
++        memset(&c, 0, sizeof c);
++        c.dst = *buf;
++        copy_add(&c, g_res[ri].buf, 0, *off, len);
++        copy_end(&c);
++    } else if (!covered)
++        memcpy(o->ptr, o->org, len);
+     if (pending == 2) gfx_overlay(gva, len, *buf, *off);
+     o->addr = gva;
+     o->size = len;

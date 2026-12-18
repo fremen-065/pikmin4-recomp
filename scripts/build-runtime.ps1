@@ -3,6 +3,7 @@
 #     GPL-3.0 work (see external\SwitchRECOMP\runtime\snxvk\README.txt).
 #   - runtime\opus\win\libopus.a : libopus 1.5.2 (BSD-3) for the hwopus service; without it Opus audio is silent.
 #   - runtime\vp9\win\libvpx.a   : libvpx 1.15.2 (BSD-3), the VP9 decoder for the game's movies; without it they stay black.
+#   - build\SDL2.dll : SDL2 2.30.10 (zlib), for game controllers (Switch Pro, PlayStation, Xbox) and rumble.
 # Usage (PowerShell, from the repo root):  .\scripts\build-runtime.ps1 [-Python python] [-Cc C:\path\to\gcc.exe] [-Force]
 # Downloads, once, the official sources the renderer's build_lib.py expects into runtime\snxvk\deps
 # (Vulkan-Headers 1.4.365, volk 1.4.363, VulkanMemoryAllocator 3.4.0), glslang 16.6.0 into tools\glslang, and the
@@ -120,3 +121,20 @@ $ErrorActionPreference = "Continue"
 $code = $LASTEXITCODE; $ErrorActionPreference = "Stop"
 if ($code -ne 0) { throw "runtime build failed ($code)" }
 Write-Host "Runtime with the Vulkan renderer, Opus and VP9: $sr\bin\runtime_win64_win32.exe"
+
+# SDL2 2.30.10 (zlib license) for game controllers: the official Windows x64 runtime, SHA-256 checked, put next to
+# the game as build\SDL2.dll. The runtime loads it if it's there (Switch Pro Controller, PlayStation, Xbox pads, rumble).
+$sdlZip = Join-Path $dl "SDL2-2.30.10-win32-x64.zip"
+if (-not (Test-Path $sdlZip)) {
+  New-Item -ItemType Directory -Force $dl | Out-Null
+  Invoke-WebRequest "https://github.com/libsdl-org/SDL/releases/download/release-2.30.10/SDL2-2.30.10-win32-x64.zip" -OutFile "$sdlZip.part" -UseBasicParsing
+  Move-Item "$sdlZip.part" $sdlZip -Force
+}
+if ((Get-FileHash $sdlZip -Algorithm SHA256).Hash -ne "EACB331E9EF8615F4D7039A55A83D192FB4983086B317592115BAC16489B13F0") {
+  Remove-Item $sdlZip; throw "SDL2-2.30.10-win32-x64.zip checksum mismatch" }
+$sdlDir = Join-Path $tools "src\SDL2-2.30.10"
+if (-not (Test-Path (Join-Path $sdlDir "SDL2.dll"))) { Expand-Archive $sdlZip -DestinationPath $sdlDir -Force }
+$buildDir = Join-Path $root "build"
+New-Item -ItemType Directory -Force $buildDir | Out-Null
+Copy-Item (Join-Path $sdlDir "SDL2.dll") (Join-Path $buildDir "SDL2.dll") -Force
+Write-Host "SDL2.dll (controllers): $buildDir\SDL2.dll"

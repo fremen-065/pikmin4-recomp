@@ -1,0 +1,214 @@
+Smoother play: async_shaders=1 (default) skips a draw while its new pipeline is compiled instead of stopping the game for
+0.5-2 s; all connected controllers are read through SDL2 (Xbox and PlayStation pads with rumble; XInput only without
+SDL2.dll, so no double input); frame_stats=1 logs average FPS, 1% low and slow frames every 10 s.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index bf40dd9..6b8eaa6 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -98,6 +98,8 @@ void vt_set(int on){
+    paces to a sync interval of 2 (an int pair at the pointer in 0x11C37A60). Both are set for 60 once the game has
+    written its own values, and only when they hold exactly what 1.0.0 writes, so another version is left alone */
+ int g_opt_game_fps=30;
++int g_opt_frame_stats=0;
++int g_opt_async_shaders=1;
+ void p4_fps_tick(void){
+   static int said;
+   if(g_opt_game_fps!=60) return;
+@@ -201,6 +203,8 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"dynamic_resolution_min")){ g_opt_resmin=(float)atof(v); if(g_opt_resmin<0.25f) g_opt_resmin=0.25f; if(g_opt_resmin>1) g_opt_resmin=1; }
+     else if(!strcmp(k,"forced_vsync")) g_opt_vsync=atoi(v);
+     else if(!strcmp(k,"game_fps")) g_opt_game_fps=atoi(v);   /* pikmin4-recomp patch */
++    else if(!strcmp(k,"frame_stats")) g_opt_frame_stats=atoi(v);   /* pikmin4-recomp patch */
++    else if(!strcmp(k,"async_shaders")) g_opt_async_shaders=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+     else if(!strcmp(k,"shader_thread")){ extern int g_opt_shader_thread; g_opt_shader_thread=atoi(v); }
+     else if(!strcmp(k,"driver_exclusive")){ g_opt_drv_excl= !strcmp(v,"auto")? -1 : atoi(v); }
+@@ -256,6 +260,8 @@ static const IniOpt INI_PERF[]={
+   {"fps_target","60","Experimental: 30 or 20 = draw only every 2nd / 3rd frame, the game keeps its normal speed (less GPU work,\n;   effects updated on skipped frames can flicker). 120 = frame generation x2 (needs Lossless.dll, see lsfg). 60 = normal"},
+   {"fps_limit","1","1 = 60 FPS, 30 = cap displayed frames at 30 while the game keeps its 60 Hz update rate, 0 = unlimited. F4 toggles between 60 and unlimited"},
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
++  {"async_shaders","1","Vulkan: 1 = while a new shader is compiled for the first time its draws are skipped (an effect shows a few\n;   frames late, no freeze), 0 = wait for it (the game stops up to ~2 s). Compiled shaders are kept for later runs"},
++  {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+   {"memory_gb","0","Memory the game sees: 0 = automatic (3.2 GB like the console, more for games that need it,\n;   e.g. Tears of the Kingdom), 4 = console (3.2 GB), 6 or 8 = extended (like yuzu's extended memory layout)"},
+@@ -363,6 +369,15 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
+   }
+   { static int once; if(!once){ once=1; if(getenv("SWR_VT")) vt_set(1); } }   /* test smooth clock w/o recording */
+   g_frames++; vt_frame();
++  { /* pikmin4-recomp patch: frame_stats=1 logs, every 10 s, the frame times between presents: average FPS, the 1% low
++       (the FPS of the slowest 1% of frames), and how many took over 25 and 50 ms */
++    extern int g_opt_frame_stats; static u64 last, t0; static u32 n, ms[4096];
++    if(g_opt_frame_stats){ u64 now=plat_ns(); if(last){ u64 d=(now-last)/100000; if(n<4096) ms[n++]=(u32)d; } last=now; if(!t0) t0=now;
++      if(now-t0>=10000000000ull && n){ u32 hist[2001]={0}; u64 sum=0; u32 o25=0,o50=0; for(u32 i=0;i<n;i++){ u32 v=ms[i]>20000?20000:ms[i]; sum+=ms[i]; hist[v/10]++; if(ms[i]>250) o25++; if(ms[i]>500) o50++; }
++        u32 want=n/100? n/100 : 1, got=0; int b=2000; for(;b>0;b--){ got+=hist[b]; if(got>=want) break; }
++        LOG("frame stats: %u frames, %.1f fps average, 1%% low %.1f fps, %u over 25 ms, %u over 50 ms\n",n,n*1e4/(double)sum,1000.0/((b+1)*1.0),o25,o50);
++        n=0; t0=now; } }
++  }
+   /* fps_limit: 1 = 60, 30 = every other image skipped (the game still runs 60 steps a second) */
+   /* in smooth recording the limiter has to count guest time and not real time, if not games that tick once per
+      frame run sped up in the video */
+diff --git a/runtime/backend_win32.c b/runtime/backend_win32.c
+index 3c5d231..399488e 100644
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -79,14 +79,15 @@ static struct {
+   int (*Attached)(SDLGC*); void (*Update)(void); short (*Axis)(SDLGC*, int); u8 (*Button)(SDLGC*, int);
+   int (*Rumble)(SDLGC*, u16, u16, u32); const char* (*Name)(SDLGC*); int (*SetHint)(const char*, const char*);
+ } sdl;
+-static SDLGC* g_gc; static int g_sdl_on; static u64 g_gc_scan;
++#define GC_MAX 4
++static SDLGC* g_gcs[GC_MAX]; static SDLGC* g_gc; static int g_sdl_on; static u64 g_gc_scan;
+ static void sdl_rumble(float lo, float hi){
+   if(!g_gc) return; if(lo<0) lo=0; if(lo>1) lo=1; if(hi<0) hi=0; if(hi>1) hi=1;
+   /* the game sends values ~200 times a second: the controller gets a change, or the same value again every 200 ms */
+   static u16 llo=0xFFFF, lhi=0xFFFF; static u64 lt; u16 l=(u16)(lo*65535.f), r=(u16)(hi*65535.f); u64 now=plat_ns();
+   if(l==llo && r==lhi && (now-lt<200000000ull || (!l && !r))) return;
+   if(now-lt<8000000ull && !(l==0 && r==0)) return;
+-  llo=l; lhi=r; lt=now; int e=sdl.Rumble(g_gc,l,r,l||r? 250 : 0);
++  llo=l; lhi=r; lt=now; int e=0; for(int i=0;i<GC_MAX;i++) if(g_gcs[i]) e|=sdl.Rumble(g_gcs[i],l,r,l||r? 250 : 0);
+   { static int said; if((l||r) && !said){ said=1; LOG("controller: first rumble (%s)\n",e? "not supported" : "sent"); } } }
+ static void sdl_load(void){
+   HMODULE h=LoadLibraryA("SDL2.dll"); if(!h) return;
+@@ -99,14 +100,25 @@ static void sdl_load(void){
+   sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");      /* there's no SDL window: our focus check gates input */
+   sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS","0");      /* buttons by position */
+   sdl.SetHint("SDL_JOYSTICK_HIDAPI_SWITCH_HOME_LED","1");
++  sdl.SetHint("SDL_JOYSTICK_HIDAPI_PS4_RUMBLE","1");             /* DualShock 4 / DualSense: rumble over Bluetooth too */
++  sdl.SetHint("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE","1");
+   if(sdl.Init(0x00002000u|0x00001000u)){ LOG("controller: SDL_Init failed\n"); return; }   /* GAMECONTROLLER | HAPTIC */
+   g_sdl_on=1; { extern void (*g_hid_rumble)(float,float); g_hid_rumble=sdl_rumble; }
+   LOG("controller: SDL2 loaded\n"); }
+-/* the first game controller, opened again after it's unplugged */
++/* up to four game controllers, all read as player 1's pad (any of them plays); new ones are looked for once a second.
++   SDL reads Xbox pads (XInput) itself, so the XInput path below only runs without SDL2.dll: no double input */
+ static void sdl_scan(void){
+-  if(g_gc && !sdl.Attached(g_gc)){ LOG("controller: %s disconnected\n",sdl.Name(g_gc)); sdl.Close(g_gc); g_gc=NULL; }
+-  if(g_gc) return; u64 now=plat_ns(); if(now-g_gc_scan<1000000000ull) return; g_gc_scan=now;
+-  for(int i=0;i<sdl.NumJoysticks();i++) if(sdl.IsGameController(i) && (g_gc=sdl.Open(i))){ LOG("controller: %s connected\n",sdl.Name(g_gc)); return; } }
++  g_gc=NULL;
++  for(int i=0;i<GC_MAX;i++) if(g_gcs[i] && !sdl.Attached(g_gcs[i])){ LOG("controller: %s disconnected\n",sdl.Name(g_gcs[i])); sdl.Close(g_gcs[i]); g_gcs[i]=NULL; }
++  u64 now=plat_ns();
++  if(now-g_gc_scan>=1000000000ull){ g_gc_scan=now;
++    for(int j=0;j<sdl.NumJoysticks();j++){ if(!sdl.IsGameController(j)) continue;
++      SDLGC* c=sdl.Open(j); if(!c) continue;   /* the same pad opened again gives the same handle */
++      int have=0, slot=-1; for(int i=0;i<GC_MAX;i++){ if(g_gcs[i]==c) have=1; if(!g_gcs[i] && slot<0) slot=i; }
++      if(have){ sdl.Close(c); continue; }   /* drops the extra reference */
++      if(slot<0){ sdl.Close(c); continue; }
++      g_gcs[slot]=c; LOG("controller: %s connected\n",sdl.Name(c)); } }
++  for(int i=0;i<GC_MAX;i++) if(g_gcs[i]){ g_gc=g_gcs[i]; break; } }
+ 
+ static void set_fullscreen(int on){
+   DWORD st=GetWindowLong(g_hwnd,GWL_STYLE);
+@@ -173,7 +185,7 @@ void backend_rec_state(int on){ if(g_hwnd) PostMessageA(g_hwnd,WM_APP+8,(WPARAM)
+ static const char* inversion_names[]={"Normal", "Left / right inverted", "Up / down inverted", "Both inverted"};
+ static const char* const cw_keys[][2]={
+   {"D-Pad","Arrows"}, {"Left stick","W A S D"}, {"Right stick","I J K L (or the mouse)"}, {"A  B  X  Y","X/Space  Z  C  V"},
+-  {"L  R  ZL  ZR","Q  E  1  3"}, {"+  -","Enter  Backspace"}, {"Controller","Xbox (XInput) pad"}};
++  {"L  R  ZL  ZR","Q  E  1  3"}, {"+  -","Enter  Backspace"}, {"Controller","Switch Pro, Xbox, PlayStation (SDL2)"}};
+ static const char* const cw_fkeys[][2]={
+   {"F1","This page"}, {"F3","Screenshot"}, {"F4","FPS limit on/off"}, {"F5","Diagnostic trace"},
+   {"F7","Record video"}, {"F8","Full resolution capture"}, {"F11","Fullscreen"}, {"Esc","Quit the game"}};
+@@ -444,7 +456,7 @@ void video_poll(void){
+     rx=(g_mouse_invert&1)?-g_mouse_rx:g_mouse_rx; ry=(g_mouse_invert&2)?-g_mouse_ry:g_mouse_ry;
+   }
+   if(g_sdl_on){ sdl.Update(); sdl_scan(); }
+-  if(g_gc && focused){   /* SDL button and axis numbers: A(south) 0, B(east) 1, X(west) 2, Y(north) 3, back 4,
++  for(int gi=0;gi<GC_MAX;gi++){ SDLGC* g_gc=g_gcs[gi]; if(!g_gc || !focused) continue;   /* SDL button and axis numbers: A(south) 0, B(east) 1, X(west) 2, Y(north) 3, back 4,
+                             start 6, sticks 7 8, shoulders 9 10, d-pad 11-14; axes lx ly rx ry, triggers 4 5 */
+     u64 x=0; for(int i=0;i<15;i++) if(sdl.Button(g_gc,i)) x|=1ull<<i;
+     int sw=g_ab_swap;
+@@ -456,7 +468,7 @@ void video_poll(void){
+     i32 ax[4]; for(int i=0;i<4;i++){ ax[i]=sdl.Axis(g_gc,i); if(ax[i]<-32767) ax[i]=-32767; }
+     if(!lx&&!ly){ lx=dz(ax[0]); ly=dz(-ax[1]); } if(!rx&&!ry){ rx=dz(ax[2]); ry=dz(-ax[3]); }
+   }
+-  if(xget && focused && !g_gc){
++  if(xget && focused && !g_sdl_on){
+     for(DWORD i=0;i<4;i++){ XST s; if(xget(i,&s)) continue; XGP* g=&s.Gamepad; WORD x=g->wButtons;
+       /* map by position like a Switch pad: A right (xbox B), B bottom (xbox A), X top, Y left */
+       if(x&0x2000) b|=1<<0; if(x&0x1000) b|=1<<1; if(x&0x8000) b|=1<<2; if(x&0x4000) b|=1<<3;
+diff --git a/runtime/snxvk_glue.c b/runtime/snxvk_glue.c
+index 220b8ca..3d387a2 100644
+--- a/runtime/snxvk_glue.c
++++ b/runtime/snxvk_glue.c
+@@ -165,6 +165,7 @@ int snxvk_start(void){
+     extern float g_opt_resf; extern int g_opt_shadows;
+     int rec= !(snxvk_dlss_mode>0 || g_opt_hdr) && !getenv("SWR_SNXVK_NO_RECORD_THREAD");
+     snxv_swr_settings_set(g_opt_resf,g_opt_shadows,snxvk_opt_vsync,g_opt_aniso,rec);
++    { extern int g_opt_async_shaders; extern void snxv_swr_settings_async(int); snxv_swr_settings_async(g_opt_async_shaders); }   /* pikmin4-recomp patch */
+     LOG("vulkan_native: command recording thread %s\n",rec? "on" : "off (DLSS or HDR output records directly)");
+     /* prebuild_shaders: the game's shaders translated in the background at start, and the pipeline recipes made from
+        them (pipeline.c rc_merge); SWR_VK_NO_PREPARE=1 = off (tests) */
+diff --git a/runtime/snxvk/src/nx/gpu/vk/swr_settings.c b/runtime/snxvk/src/nx/gpu/vk/swr_settings.c
+index 82cf480..90aa448 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/swr_settings.c
++++ b/runtime/snxvk/src/nx/gpu/vk/swr_settings.c
+@@ -12,6 +12,9 @@ void swr_settings_set(float resolution, int shadows, int vsync, int anisotropy,
+     g_settings.compiled_macros = 0;
+     g_settings.vulkan_video_decode = 0;
+ }
++/* pikmin4-recomp patch: async_shaders=1, a draw whose new pipeline is still being made is skipped (record.c) */
++int g_vk_async_pipes;
++void swr_settings_async(int on) { g_vk_async_pipes = on; }
+ int swr_settings_recording_thread(void) { return g_settings.vulkan_recording_thread; }
+ /* [Graphics] prebuild_shaders: the shipped-shader pass over the RomFS's system/shd (snxvk_glue.c romfs_files), in the
+    background (1, not 2: no count first, no screen), whose shaders the pipeline recipes are made from (pipeline.c) */
+diff --git a/runtime/snxvk/src/nx/gpu/vk/pipeline.c b/runtime/snxvk/src/nx/gpu/vk/pipeline.c
+index 2876ad3..1d7c3a9 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/pipeline.c
++++ b/runtime/snxvk/src/nx/gpu/vk/pipeline.c
+@@ -1103,6 +1103,14 @@ VkPipeline vk_pipeline_resolve(VkPipeline h) {
+     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+     return got;
+ }
++/* pikmin4-recomp patch: the pipeline a handle names if it is ready, VK_NULL_HANDLE while a worker still makes it */
++VkPipeline vk_pipeline_try(VkPipeline h) {
++    u64 v = (u64)(uintptr_t)h;
++    if ((v & ~(u64)0xFFFFFFFFull) != PIPE_STANDIN) return h;
++    u32 i = (u32)v - 1;
++    Pipe* p = g_pstand[i / PSTAND_PAGE][i % PSTAND_PAGE];
++    return __atomic_load_n(&p->ready, __ATOMIC_ACQUIRE) ? p->p : VK_NULL_HANDLE;
++}
+ /* the pipeline a handle from vk_pipeline_get_deferred names once it is ready, else the handle: without waiting */
+ VkPipeline vk_pipeline_ready(VkPipeline h) {
+     u64 v = (u64)(uintptr_t)h;
+diff --git a/runtime/snxvk/src/nx/gpu/vk/record.c b/runtime/snxvk/src/nx/gpu/vk/record.c
+index 9ffbdde..0633d33 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/record.c
++++ b/runtime/snxvk/src/nx/gpu/vk/record.c
+@@ -317,9 +317,25 @@ typedef struct {
+     VkPipelineBindPoint bp;
+     VkPipeline p;
+ } BindPipelineArgs;
++/* pikmin4-recomp patch: with async_shaders=1 a graphics pipeline still being made isn't waited for: its draws are
++   skipped until it's ready (a new effect shows a few frames late instead of the game stopping for 0.5 to 2 s while the
++   driver compiles it). Compute pipelines are always waited for */
++extern int g_vk_async_pipes;
++VkPipeline vk_pipeline_try(VkPipeline h);
++static u64 g_rec_async_skips;
++static int g_rec_async_skip;
+ static void bind_pipeline_run(const void* p) {
+     const BindPipelineArgs* x = p;
+-    VkPipeline pipe = vk_pipeline_resolve(x->p);
++    VkPipeline pipe;
++    g_rec_async_skip = 0;
++    if (x->bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_vk_async_pipes) {
++        pipe = vk_pipeline_try(x->p);
++        if (!pipe) {
++            g_rec_async_skip = 1;
++            if (!g_rec_async_skips++) LOG("vulkan: async_shaders: draws skipped while their pipeline is made\n");
++        }
++    } else
++        pipe = vk_pipeline_resolve(x->p);
+     if (x->bp == VK_PIPELINE_BIND_POINT_GRAPHICS) g_rec_unbound = !pipe;
+     if (pipe) vkCmdBindPipeline(x->cb, x->bp, pipe);
+ }
+@@ -335,6 +351,7 @@ void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline
+ }
+ static int rec_drop_draw(void) {
+     if (!g_rec_unbound) return 0;
++    if (g_rec_async_skip) return 1;
+     if (!g_rec_dropped++) WARN("vulkan: a pipeline couldn't be made: its draws are dropped\n");
+     return 1;
+ }

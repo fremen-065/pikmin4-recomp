@@ -32,12 +32,36 @@ if (-not $Python) {
 }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 # Local fixes to the submodule (patches\*.patch), applied once; e.g. GCC 14+ rejects implicit declarations.
-foreach ($p in Get-ChildItem "$root\patches" -Filter *.patch | Sort-Object Name) {
-  git -C $sr apply --reverse --check $p.FullName 2>$null
-  if ($LASTEXITCODE -ne 0) {
+# Later patches change lines earlier ones added, so a single patch can't be checked on its own: the whole chain is
+# applied to a clean copy of the submodule's HEAD and the files it touches are compared with the submodule's.
+$patches = @(Get-ChildItem "$root\patches" -Filter *.patch | Sort-Object Name)
+$ErrorActionPreference = "Continue"
+git -C $sr diff --quiet HEAD -- runtime 2>$null
+$clean = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = "Stop"
+if ($clean) {
+  foreach ($p in $patches) {
     git -C $sr apply $p.FullName
     if ($LASTEXITCODE -ne 0) { throw "could not apply $($p.Name) to external\SwitchRECOMP" }
   }
+} else {
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("p4chain_" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  try {
+    git -C $sr archive -o "$tmp\rt.tar" HEAD runtime
+    tar -xf "$tmp\rt.tar" -C $tmp
+    $touched = @{}
+    foreach ($p in $patches) {
+      git -C $tmp apply --whitespace=nowarn $p.FullName
+      if ($LASTEXITCODE -ne 0) { throw "$($p.Name) does not apply in order to a clean external\SwitchRECOMP" }
+      Select-String -Path $p.FullName -Pattern '^\+\+\+ b/(.+)$' | ForEach-Object { $touched[$_.Matches[0].Groups[1].Value] = 1 }
+    }
+    $bad = @($touched.Keys | Where-Object {
+      $want = "$tmp\$_"; $have = Join-Path $sr $_
+      -not (Test-Path $have) -or ([IO.File]::ReadAllText($want) -replace "`r", "") -ne ([IO.File]::ReadAllText($have) -replace "`r", "")
+    })
+    if ($bad.Count) { throw "external\SwitchRECOMP has changes that are not patches\*.patch applied in order: $($bad -join ', ')" }
+  } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }
 # The Vulkan renderer (default in config\pikmin4.ini) and Opus audio need a runtime linked with libsnxvk.a and
 # libopus.a; build them once.

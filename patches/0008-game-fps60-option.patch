@@ -1,0 +1,57 @@
+Pikmin 4 1.0.0: game_fps=60 in Pikmin4.ini lifts the game's two 30 FPS limiters (default 30, as on the console).
+
+The engine's fixed frame rate (30.0f -> 60.0f) and the render thread's sync interval (2 -> 1) are set in memory,
+only when they hold exactly the values 1.0.0 writes. No game code or data is copied.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index 3a11c96..3968cb1 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -93,6 +93,22 @@ void vt_set(int on){
+   pm_lock(&g_vt_m); vt_rebase(plat_ns()-g_t0,1.0); g_vt_fr=0; g_vt_lastfr=0; pm_unlock(&g_vt_m);
+   g_vt_on= on && g_opt_rec_smooth; }
+ 
++/* pikmin4-recomp patch: game_fps=60. Pikmin 4 1.0.0 (Unreal Engine) holds 30 FPS twice: the engine object
++   (pointer at 0x11D7F880) uses a fixed frame rate (flag bit 6 at +0x7A4, 30.0f at +0x7A8), and the render thread
++   paces to a sync interval of 2 (an int pair at the pointer in 0x11C37A60). Both are set for 60 once the game has
++   written its own values, and only when they hold exactly what 1.0.0 writes, so another version is left alone */
++int g_opt_game_fps=30;
++void p4_fps_tick(void){
++  static int said;
++  if(g_opt_game_fps!=60) return;
++  u64 eng=gr64(0x11D7F880ull);
++  if(eng>0x100000000ull && !(eng&7)){
++    float fr, want=60.0f; memcpy(&fr,GP(eng+0x7A8),4); u8 flags=*(u8*)GP(eng+0x7A4);
++    if((flags&0x40) && fr==30.0f){ memcpy(GP(eng+0x7A8),&want,4); if(!(said&1)){ said|=1; LOG("game_fps: engine frame rate 30 -> 60\n"); } } }
++  u64 pa=gr64(0x11C37A60ull);
++  if(pa>0x100000ull && !(pa&3) && gr32(pa)==2 && gr32(pa+4)==2){ gw32(pa,1); gw32(pa+4,1); if(!(said&2)){ said|=2; LOG("game_fps: render pacing interval 2 -> 1\n"); } }
++}
++
+ /* vsync ticks on guest time */
+ static void vsync_tick_vt(void){
+   static u64 next; if(!g_vt_on){ next=0; vi_vsync_tick(); return; }
+@@ -184,6 +200,7 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"dynamic_resolution")) g_opt_resdyn=atoi(v);
+     else if(!strcmp(k,"dynamic_resolution_min")){ g_opt_resmin=(float)atof(v); if(g_opt_resmin<0.25f) g_opt_resmin=0.25f; if(g_opt_resmin>1) g_opt_resmin=1; }
+     else if(!strcmp(k,"forced_vsync")) g_opt_vsync=atoi(v);
++    else if(!strcmp(k,"game_fps")) g_opt_game_fps=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+     else if(!strcmp(k,"shader_thread")){ extern int g_opt_shader_thread; g_opt_shader_thread=atoi(v); }
+     else if(!strcmp(k,"driver_exclusive")){ g_opt_drv_excl= !strcmp(v,"auto")? -1 : atoi(v); }
+@@ -238,6 +255,7 @@ static const IniOpt INI_PERF[]={
+   {"fps_target","60","Experimental: 30 or 20 = draw only every 2nd / 3rd frame, the game keeps its normal speed (less GPU work,\n;   effects updated on skipped frames can flicker). 120 = frame generation x2 (needs Lossless.dll, see lsfg). 60 = normal"},
+   {"fps_limit","1","1 = 60 FPS, 30 = cap displayed frames at 30 while the game keeps its 60 Hz update rate, 0 = unlimited. F4 toggles between 60 and unlimited"},
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
++  {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+   {"memory_gb","0","Memory the game sees: 0 = automatic (3.2 GB like the console, more for games that need it,\n;   e.g. Tears of the Kingdom), 4 = console (3.2 GB), 6 or 8 = extended (like yuzu's extended memory layout)"},
+   {"driver_exclusive","auto","auto = on for intel on windows (its driver crashes when compiling and drawing at the same time),\n;   1 = always, 0 = never"},
+@@ -457,6 +475,8 @@ int swr_main(int argc, char** argv){
+     /* bail out of the slow clock if nothing was presented for 3s */
+     { static int lf=-1, still; if(g_vt_on && !g_rec_active){ if(g_frames!=lf){ lf=g_frames; still=0; } else if(++still==180){ vt_set(0); WARN("smooth recording: the game stopped presenting images; back to the normal clock\n"); } } else { lf=-1; still=0; } }
+     frontend_frame();
++    /* pikmin4-recomp patch: game_fps=60 lifts Pikmin 4 1.0.0's two 30 FPS limiters (patches/README.md, "fps60") */
++    { extern void p4_fps_tick(void); p4_fps_tick(); }
+     if(++tick%300==0) save_hints();
+     { extern void snxvk_tick(int); snxvk_tick(tick); }   /* vulkan_native saves its pipeline cache now and then */
+     /* dump thread states to threads.txt every 15s, useful when something hangs */

@@ -1,0 +1,151 @@
+The text box for the game's software keyboard (name entry) runs on a thread of its own instead of the game thread
+that asked for it: in Pikmin 4's name entry it closed within 10 ms every time, so the game always got its default
+name. It gets a letter grid the controller types with (d-pad or stick to move, A type, Y delete, X space, + OK,
+B cancel; the mouse can click letters too), the pad drives the box and not the game while it is open, and an
+Enter or Esc already held when it opens is ignored. It logs how it closed.
+
+diff --git a/runtime/backend_win32.c b/runtime/backend_win32.c
+index 399488e..50afa7b 100644
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -439,8 +439,11 @@ static i32 axis(u64 b, int neg, int pos){ return ((b>>pos)&1? 32767:0) - ((b>>ne
+ static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
+ 
+ void video_poll(void){
+-  int focused=GetForegroundWindow()==g_hwnd && !g_controls_open;
+-  u64 k=focused?keys_held:0, b=k&0xFFFFull;
++  /* pikmin4-recomp patch: while the keyboard box (plat.c) is open and in front, the pad drives it, not the game */
++  extern volatile void* g_kb_win; extern volatile u64 g_kb_pad; HWND fg=GetForegroundWindow(); HWND kbw=(HWND)g_kb_win;
++  int in_kb= kbw && fg==kbw;
++  int focused=(fg==g_hwnd || in_kb) && !g_controls_open;
++  u64 k=(focused && !in_kb)?keys_held:0, b=k&0xFFFFull;
+   i32 lx=axis(k,40,42), ly=axis(k,43,41), rx=axis(k,44,46), ry=axis(k,47,45);
+   if(g_mouse_mode){
+     u64 now=plat_ns(); u64 elapsed=now-g_mouse_time;
+@@ -485,6 +488,7 @@ void video_poll(void){
+   if(g_script[0]){ /* test input like the X11 backend: "ms:hex,ms:hex,..." holds those buttons for 300 ms */
+     u64 el=(plat_ns()-g_start)/1000000ull; const char* p=g_script;
+     while(*p){ u64 t=strtoull(p,(char**)&p,10); if(*p!=':') break; p++; u64 m=strtoull(p,(char**)&p,16); if(el>=t && el<t+300) b|=m; if(*p==',') p++; } }
++  if(kbw){ g_kb_pad= in_kb? b : 0; b=0; lx=ly=rx=ry=0; }
+   g_pad.buttons=b; g_pad.lx=lx; g_pad.ly=ly; g_pad.rx=rx; g_pad.ry=ry;
+ }
+ 
+diff --git a/runtime/plat.c b/runtime/plat.c
+index b9c0ef9..a265e11 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -324,10 +324,19 @@ int plat_addr_module(u64 a, char* name, int n, u64* off){ HMODULE hm=NULL;
+    default text. returns the length in UTF-16 units, -1 = keep the default */
+ #include "swkbd_font.h"
+ #include <math.h>   /* pikmin4-recomp patch: GCC 14+ rejects the implicit sinf */
+-static struct { wchar_t txt[1024]; int n, max, all, res, hover, tick; float s; HFONT fb, fh; } KB;
++static struct { wchar_t txt[1024]; int n, max, all, res, hover, tick; float s; HFONT fb, fh;
++  int gx, gy, cell, enter_held, esc_held; } KB;   /* pikmin4-recomp patch: letter grid for controllers */
+ #define KB_W 680
+-#define KB_H 268
++#define KB_H 560
+ #define KB_BAR 84
++/* pikmin4-recomp patch: a letter grid the controller (or the mouse) types with. backend_win32.c's video_poll gives
++   the pad's buttons to the box while it is open (and none to the game) */
++#define KB_GW 13
++#define KB_GH 5
++static const wchar_t* kb_grid[KB_GH]={L"ABCDEFGHIJKLM",L"NOPQRSTUVWXYZ",L"abcdefghijklm",L"nopqrstuvwxyz",L"0123456789-'."};
++volatile void* g_kb_win; volatile u64 g_kb_pad;
++static void kb_put(wchar_t c){ if(KB.all) KB.n=0; KB.all=0; if(KB.n<KB.max) KB.txt[KB.n++]=c; }
++static void kb_del(void){ if(KB.all) KB.n=0; else if(KB.n) KB.n--; KB.all=0; }
+ static COLORREF kb_pulse(void){ float t=(sinf(KB.tick*0.12f)+1)*0.5f;   /* the tool's selection frame: cyan that breathes */
+   return RGB((int)(0+t*90),(int)(200+t*40),(int)(225+t*25)); }
+ static void kb_rrect(HDC d, int x, int y, int w, int h, int r, COLORREF c){
+@@ -356,6 +365,13 @@ static void kb_paint(HWND h){
+   if(!KB.all && (KB.tick/16)%2==0){ RECT cr={fx+pad+z.cx+1,fy+(int)(12*s),fx+pad+z.cx+1+(int)(2*s<2?2:2*s),fy+fh-(int)(12*s)};
+     HBRUSH b=CreateSolidBrush(RGB(0,200,225)); FillRect(d,&cr,b); DeleteObject(b); }
+   { wchar_t c[32]; int k=swprintf(c,32,L"%d / %d",KB.n,KB.max); kb_text(d,KB.fh,c,k,W/2,fy+fh+(int)(20*s),RGB(160,160,160)); }
++  { int gy0=fy+fh+(int)(44*s), cw=(W-2*fx)/KB_GW, ch=(int)(44*s);
++    for(int r=0;r<KB_GH;r++) for(int c=0;c<KB_GW;c++){ int x=fx+c*cw, y=gy0+r*ch; int sel= r==KB.gy && c==KB.gx;
++      kb_rrect(d,x+2,y+2,cw-4,ch-4,(int)(4*s),sel? RGB(0,120,140) : RGB(58,58,58));
++      if(sel) kb_frame(d,x+2,y+2,cw-4,ch-4,(int)(4*s),(int)(2*s)<1?1:(int)(2*s),kb_pulse());
++      kb_text(d,KB.fh,&kb_grid[r][c],1,x+cw/2,y+ch/2,RGB(255,255,255)); }
++    const wchar_t* hint=L"Controller:  A type   Y delete   X space   + OK   B cancel";
++    kb_text(d,KB.fh,hint,(int)wcslen(hint),W/2,gy0+KB_GH*ch+(int)(22*s),RGB(160,160,160)); }
+   /* button bar, like the tool's dialogs: separator, two halves, cyan labels, pulsing frame on the focused one */
+   int by=H-(int)(KB_BAR*s), bw=W/2;
+   { RECT l={0,by,W,by+1}; HBRUSH b=CreateSolidBrush(RGB(80,80,80)); FillRect(d,&l,b); RECT v={bw,by,bw+1,H}; FillRect(d,&v,b); DeleteObject(b); }
+@@ -370,9 +386,11 @@ static LRESULT CALLBACK kb_proc(HWND h, UINT m, WPARAM w, LPARAM l){
+     case WM_ERASEBKGND: return 1;
+     case WM_TIMER: KB.tick++; InvalidateRect(h,NULL,0); return 0;
+     case WM_KEYDOWN:
+-      if(w==VK_RETURN){ KB.res=1; return 0; } if(w==VK_ESCAPE){ KB.res=-1; return 0; }
+-      if(w==VK_BACK){ if(KB.all) KB.n=0; else if(KB.n) KB.n--; KB.all=0; InvalidateRect(h,NULL,0); return 0; }
++      /* an Enter or Esc that was already held when the box opened (the press that opened it) doesn't count */
++      if(w==VK_RETURN){ if(!KB.enter_held && !(l&(1<<30))) KB.res=1; return 0; } if(w==VK_ESCAPE){ if(!KB.esc_held && !(l&(1<<30))) KB.res=-1; return 0; }
++      if(w==VK_BACK){ kb_del(); InvalidateRect(h,NULL,0); return 0; }
+       break;
++    case WM_KEYUP: if(w==VK_RETURN) KB.enter_held=0; if(w==VK_ESCAPE) KB.esc_held=0; break;
+     case WM_CHAR:
+       if(w==0x16 && OpenClipboard(h)){ HANDLE c=GetClipboardData(CF_UNICODETEXT); const wchar_t* p= c? (const wchar_t*)GlobalLock(c) : NULL;   /* Ctrl+V */
+         if(p){ if(KB.all) KB.n=0; KB.all=0; for(;*p && KB.n<KB.max;p++) if(*p>=0x20) KB.txt[KB.n++]=*p; GlobalUnlock(c); }
+@@ -381,11 +399,15 @@ static LRESULT CALLBACK kb_proc(HWND h, UINT m, WPARAM w, LPARAM l){
+       return 0;
+     case WM_MOUSEMOVE: { RECT rc; GetClientRect(h,&rc); int y=(short)HIWORD(l), x=(short)LOWORD(l);
+       KB.hover= y>=rc.bottom-(int)(KB_BAR*KB.s)? (x<rc.right/2? 0 : 1) : -1; return 0; }
+-    case WM_LBUTTONUP: if(KB.hover>=0) KB.res= KB.hover? 1 : -1; return 0;
++    case WM_LBUTTONUP: if(KB.hover>=0){ KB.res= KB.hover? 1 : -1; return 0; }
++      { RECT rc; GetClientRect(h,&rc); int x=(short)LOWORD(l), y=(short)HIWORD(l); float s=KB.s;
++        int fx=(int)(40*s), gy0=(int)(84*s)+(int)(56*s)+(int)(44*s), cw=(rc.right-2*fx)/KB_GW, ch=(int)(44*s);
++        if(x>=fx && x<fx+KB_GW*cw && y>=gy0 && y<gy0+KB_GH*ch){ KB.gx=(x-fx)/cw; KB.gy=(y-gy0)/ch; kb_put(kb_grid[KB.gy][KB.gx]); InvalidateRect(h,NULL,0); } }
++      return 0;
+     case WM_CLOSE: KB.res=-1; return 0;
+   }
+   return DefWindowProcW(h,m,w,l); }
+-int plat_text_input(const u16* def, u16* out, int max){
++static int kb_run(const u16* def, u16* out, int max){
+   static int font_done; if(!font_done){ DWORD nf=0; AddFontMemResourceEx((void*)g_hind_ttf,sizeof g_hind_ttf,NULL,&nf); font_done=1; }
+   HINSTANCE hi=GetModuleHandleW(NULL);
+   WNDCLASSW wc={0}; wc.lpfnWndProc=kb_proc; wc.hInstance=hi; wc.lpszClassName=L"SwrKeyboard"; wc.hCursor=LoadCursor(NULL,IDC_ARROW); RegisterClassW(&wc);
+@@ -401,16 +423,44 @@ int plat_text_input(const u16* def, u16* out, int max){
+   if(dim) SetLayeredWindowAttributes(dim,0,140,LWA_ALPHA);                        /* the tool dims to 55% */
+   int w=(int)(KB_W*s), h=(int)(KB_H*s);
+   HWND win=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"SwrKeyboard",L"Keyboard",WS_POPUP,gr.left+(gw-w)/2,gr.top+(gh-h)/2,w,h,NULL,NULL,hi,NULL);
+-  if(!win){ if(dim) DestroyWindow(dim); DeleteObject(KB.fb); DeleteObject(KB.fh); return -1; }
++  if(!win){ LOG("applet: keyboard box could not be made (error %lu)\n",GetLastError()); if(dim) DestroyWindow(dim); DeleteObject(KB.fb); DeleteObject(KB.fh); return -1; }
+   SetWindowRgn(win,CreateRoundRectRgn(0,0,w+1,h+1,(int)(12*s),(int)(12*s)),1);
+   ShowWindow(win,SW_SHOW); SetForegroundWindow(win); SetFocus(win); SetTimer(win,1,30,NULL);
+-  MSG m; while(!KB.res && GetMessageW(&m,NULL,0,0)>0){ TranslateMessage(&m); DispatchMessageW(&m); }
++  KB.enter_held=(GetAsyncKeyState(VK_RETURN)&0x8000)!=0; KB.esc_held=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
++  g_kb_win=win; g_kb_pad=0;
++  /* the pad: buttons held when the box opened wait for a release; d-pad / left stick move with repeat */
++  u64 prev=~0ull, rep_t=0; int quit=0;
++  while(!KB.res && !quit){
++    MsgWaitForMultipleObjects(0,NULL,FALSE,16,QS_ALLINPUT);
++    MSG m; while(PeekMessageW(&m,NULL,0,0,PM_REMOVE)){ if(m.message==WM_QUIT){ quit=1; break; } TranslateMessage(&m); DispatchMessageW(&m); }
++    u64 b=g_kb_pad, dn=b&~prev; if(prev==~0ull) dn=0; prev=b; u64 now=plat_ns();
++    int dx=((b>>14)&1)|((b>>18)&1), dxl=((b>>12)&1)|((b>>16)&1), dy=((b>>15)&1)|((b>>19)&1), dyu=((b>>13)&1)|((b>>17)&1);
++    int mv=dx||dxl||dy||dyu, fresh=(dn&(0xFULL<<12|0xFULL<<16))!=0;
++    if(mv && (fresh || now>=rep_t)){ KB.gx=(KB.gx+dx-dxl+KB_GW)%KB_GW; KB.gy=(KB.gy+dy-dyu+KB_GH)%KB_GH; rep_t=now+(fresh? 350000000ull : 90000000ull); InvalidateRect(win,NULL,0); }
++    if(dn&(1ull<<0)){ kb_put(kb_grid[KB.gy][KB.gx]); InvalidateRect(win,NULL,0); }   /* A */
++    if(dn&(1ull<<3)){ kb_del(); InvalidateRect(win,NULL,0); }                      /* Y */
++    if(dn&(1ull<<2)){ kb_put(L' '); InvalidateRect(win,NULL,0); }                  /* X */
++    if(dn&(1ull<<10)) KB.res=1;                                                    /* + */
++    if(dn&(1ull<<1)) KB.res=-1;                                                    /* B */
++  }
++  /* the pad's A, B and + are let go before the game gets the pad back, or it reads them as a press */
++  for(int i=0;i<100 && (g_kb_pad&((1ull<<0)|(1ull<<1)|(1ull<<10)));i++) Sleep(10);
++  g_kb_win=NULL;
++  LOG("applet: keyboard box closed (%s)\n",KB.res==1? "OK" : KB.res==-1? "cancel" : "window closed");
+   int n=-1; if(KB.res==1){ n=KB.n; memcpy(out,KB.txt,n*2); }
+   KillTimer(win,1); DestroyWindow(win); if(dim) DestroyWindow(dim); DeleteObject(KB.fb); DeleteObject(KB.fh);
+   /* wait until Enter/Esc are released, if not the game reads it as a button press when it gets the focus back */
+   for(int i=0;i<100 && ((GetAsyncKeyState(VK_RETURN)|GetAsyncKeyState(VK_ESCAPE))&0x8000);i++) Sleep(10);
+   if(game) SetForegroundWindow(game);
+   return n; }
++/* pikmin4-recomp patch: the box runs on a thread of its own, not on the game's thread that asked for it (a fresh
++   game thread opened it and it closed within 10 ms each time, in Pikmin 4's name entry) */
++typedef struct { const u16* def; u16* out; int max, n; } KbJob;
++static unsigned __stdcall kb_thread(void* a){ KbJob* j=a; j->n=kb_run(j->def,j->out,j->max); return 0; }
++int plat_text_input(const u16* def, u16* out, int max){
++  KbJob j={def,out,max,-1}; uintptr_t h=_beginthreadex(NULL,1<<20,kb_thread,&j,0,NULL);
++  if(!h) return kb_run(def,out,max);
++  WaitForSingleObject((HANDLE)h,INFINITE); CloseHandle((HANDLE)h); return j.n; }
+ #else
+ /* ------------------------------------------------------------------ POSIX */
+ #include <sys/mman.h>

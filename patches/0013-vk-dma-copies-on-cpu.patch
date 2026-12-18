@@ -1,0 +1,163 @@
+Copy-engine copies the GPU holds nothing of are done in guest memory (a fill, or a plain copy from a pitch linear
+source into a pitch linear or block linear destination, with no pending GPU result or drawn render target on either
+side). On the GPU each was a submit and a full GPU wait to land the destination: ~10 a frame in Pikmin 4, nearly all
+fills and texture uploads into block linear layout. Checked byte for byte against the GPU (SNX_DMA_VERIFY=1, 25000
+copies, none differ); SNX_DMA_ON_GPU=1 keeps every copy on the GPU.
+
+diff --git a/runtime/snxvk/src/nx/gpu/vk/dma.c b/runtime/snxvk/src/nx/gpu/vk/dma.c
+index d3ea426..0dbacb0 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/dma.c
++++ b/runtime/snxvk/src/nx/gpu/vk/dma.c
+@@ -9,7 +9,10 @@
+    Under vk_lock, in the frame's command buffer: the semaphore after the copy is the renderer's queued release, which
+    comes after it */
+ #include <string.h>
++#include <stdlib.h>
+ #include "nx/gpu/vk/vk.h"
++#include "nx/gpu/vk/pending_pages.h"
++#include "nx/gpu/renderer.h"
+ #include "nx/hle/services/nvdrv.h"
+ #include "nx/memory/mem.h"
+ #include "nx/runtime/platform/log.h"
+@@ -145,11 +148,140 @@ static int dma(const GpuDmaOp* o) {
+     vk_own_res_unref(d);
+     return ok;
+ }
++/* pikmin4-recomp patch: copies the GPU holds nothing of are done here, guest memory to guest memory. On the GPU each
++   copy was a submit and a full GPU wait to land its destination: ~10 a frame and up to ~10 ms of the GPU thread's frame
++   in Pikmin 4, whose copies are almost all fills and uploads from a linear source into a block linear texture. Taken
++   here: a fill or a plain (unremapped) copy from a pitch linear source, into a pitch linear or block linear side, with
++   no pending GPU result and no render target drawn over either side, and the destination's touched bytes contiguous
++   in host memory. SNX_DMA_ON_GPU=1 keeps every copy on the GPU; SNX_DMA_VERIFY=1 does them on the GPU and compares
++   (vk_lock held) */
++/* the byte offset of (x, y) in a block linear side's slice z (the Tegra GOB layout: 64 bytes by 8 rows, 2^bh GOBs a
++   block high and 2^bd deep) */
++static u64 bl_off(const GpuDmaSide* s, u32 x, u32 y) {
++    u64 gobs_x = ((u64)s->wb + 63) >> 6, bh_rows = (u64)8 << s->bh;
++    u64 rows = ((((u64)s->h + 7) >> 3) + (1u << s->bh) - 1) >> s->bh, bsize = (u64)512 << (s->bh + s->bd);
++    u64 blk = (((u64)(s->z >> s->bd) * rows + y / bh_rows) * gobs_x + (x >> 6)) * bsize;
++    u64 gob = ((y % bh_rows) >> 3) + ((u64)(s->z & ((1u << s->bd) - 1)) << s->bh);
++    u32 xi = x & 63, yi = y & 7;
++    return blk + gob * 512 + (xi >> 5) * 256 + (yi >> 1) * 64 + ((xi >> 4) & 1) * 32 + (yi & 1) * 16 + (xi & 15);
++}
++/* the destination bytes [lo, hi) the copy's lines touch, from its address */
++static int dst_range(const GpuDmaOp* o, u64* lo, u64* hi) {
++    const GpuDmaSide* d = &o->dst;
++    u64 l = ~0ull, h = 0;
++    if (!d->bl) {
++        *lo = 0;
++        *hi = (u64)d->pitch * (o->lines - 1) + o->line_out;
++        return 1;
++    }
++    for (u32 i = 0; i < o->lines; i++) {
++        u32 y = d->oy + i;
++        if (y >= d->h) break; /* rows past the surface take no writes */
++        for (u32 x = d->ox & ~63u; x < d->ox + o->line_out; x += 64) {
++            u64 a = bl_off(d, x, y) & ~(u64)511;
++            if (a < l) l = a;
++            if (a + 512 > h) h = a + 512;
++        }
++    }
++    if (h <= l) return 0;
++    *lo = l;
++    *hi = h;
++    return 1;
++}
++/* the lines written into base, the destination's bytes from its address (base indexed by offset from it) */
++static void dst_write(const GpuDmaOp* o, u8* base, const u8* src) {
++    const GpuDmaSide* d = &o->dst;
++    u8 elem[16];
++    u32 es = o->cs * o->nd, i, j, k;
++    if (o->fill) /* each element: its components, each const A or const B, cs bytes little-endian */
++        for (k = 0; k < o->nd; k++) {
++            u32 v = o->sel[k] == 4 ? o->const_a : o->const_b;
++            for (j = 0; j < o->cs; j++) elem[k * o->cs + j] = (u8)(v >> (8 * j));
++        }
++    for (i = 0; i < o->lines; i++) {
++        const u8* line = o->fill ? NULL : src + (u64)i * o->src.pitch;
++        if (!d->bl) {
++            u8* p = base + (u64)i * d->pitch;
++            if (line)
++                memcpy(p, line, o->line_out);
++            else
++                for (j = 0; j < o->line_out; j++) p[j] = elem[j % es];
++            continue;
++        }
++        u32 y = d->oy + i;
++        if (y >= d->h) break;
++        for (j = 0; j < o->line_out;) { /* 16-byte runs are contiguous in a GOB */
++            u32 x = d->ox + j, n = 16 - (x & 15);
++            if (n > o->line_out - j) n = o->line_out - j;
++            u8* p = base + bl_off(d, x, y);
++            if (line)
++                memcpy(p, line + j, n);
++            else
++                for (k = 0; k < n; k++) p[k] = elem[(j + k) % es];
++            j += n;
++        }
++    }
++}
++static int dma_cpu(const GpuDmaOp* o) {
++    static int mode = -1; /* 0 on the CPU, 1 GPU only, 2 verify */
++    u64 sspan = 0, dspan, lo, hi;
++    u8 *s = NULL, *host;
++    if (mode < 0) mode = getenv("SNX_DMA_ON_GPU") ? 1 : getenv("SNX_DMA_VERIFY") ? 2 : 0;
++    if (mode == 1 || o->src.bl || (o->remap && o->shuffle && !o->fill) || (!o->fill && o->line_in != o->line_out) ||
++        (o->fill && o->cs * o->nd > 16))
++        return 0;
++    if (o->dst.bl && (o->dst.bh > 5 || o->dst.bd > 5)) return 0;
++    if (!o->fill) sspan = side_span(&o->src, o->lines, o->line_in);
++    dspan = side_span(&o->dst, o->lines, o->line_out);
++    if (dspan > g_vk.alloc_cap || sspan > ((u64)64 << 20) || !dst_range(o, &lo, &hi) || hi > dspan) return 0;
++    if (__atomic_load_n(&g_gfx_img_any, __ATOMIC_ACQUIRE) || (sspan && pend_hit(&g_pend_any, o->src.addr, sspan)) ||
++        pend_hit(&g_pend_any, o->dst.addr + lo, hi - lo) ||
++        (sspan && vk_rt_drawn_in(o->src.addr, o->src.addr + sspan, NULL, 0)) ||
++        vk_rt_drawn_in(o->dst.addr + lo, o->dst.addr + hi, NULL, 0))
++        return 0;
++    host = gmem_host(o->dst.addr + lo, hi - lo);
++    if (!host) return 0;
++    if (sspan && !o->snap) {
++        if (!(s = (u8*)malloc((size_t)sspan))) return 0;
++        gmem_read_raw(o->src.addr, s, sspan);
++    }
++    if (mode == 2) { /* the GPU's result compared with this one */
++        static u64 n, bad;
++        u8* want = (u8*)malloc((size_t)(hi - lo));
++        if (want) {
++            memcpy(want, host, (size_t)(hi - lo));
++            dst_write(o, want - lo, s ? s : o->snap);
++            if (!dma(o)) {
++                free(want);
++                free(s);
++                return 1;
++            }
++            n++;
++            if (memcmp(want, gmem_host(o->dst.addr + lo, hi - lo), (size_t)(hi - lo))) {
++                bad++;
++                LOG_LIMIT(20, "dma verify: mismatch, fill %d dst bl %d (wb %u h %u bh %u bd %u z %u ox %u oy %u) %u lines x %u bytes\n",
++                          o->fill, o->dst.bl, o->dst.wb, o->dst.h, o->dst.bh, o->dst.bd, o->dst.z, o->dst.ox, o->dst.oy,
++                          o->lines, o->line_out);
++            }
++            if (n % 1000 == 0) LOG("dma verify: %llu copies compared, %llu differ\n", (unsigned long long)n, (unsigned long long)bad);
++            free(want);
++            free(s);
++            return 1;
++        }
++        free(s);
++        return 0;
++    }
++    gmem_before_write(o->dst.addr + lo, hi - lo);
++    dst_write(o, host - lo, s ? s : o->snap);
++    gpu_mem_written(o->dst.addr + lo, hi - lo); /* what is built from the bytes (textures, buffers) takes the new ones */
++    free(s);
++    return 1;
++}
+ int vk_dma_copy(const GpuDmaOp* o) {
+     int r;
+     if (!o->lines || !o->line_out) return 1;
+     vk_lock();
+-    r = dma(o);
++    r = dma_cpu(o) || dma(o);
+     vk_unlock();
+     return r;
+ }
