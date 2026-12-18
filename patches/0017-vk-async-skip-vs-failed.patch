@@ -1,0 +1,47 @@
+With async_shaders, only a graphics bind decides whether the draws after it are skipped while their pipeline is
+being made: a compute bind in between made those draws count as "couldn't be made" (a warning seen in Pikmin 4's
+cutscene after character creation, with no Vulkan error). A pipeline that failed is now told apart from one that is
+still being made (vk_pipeline_pending).
+
+diff --git a/runtime/snxvk/src/nx/gpu/vk/pipeline.c b/runtime/snxvk/src/nx/gpu/vk/pipeline.c
+index 1d7c3a9..152725e 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/pipeline.c
++++ b/runtime/snxvk/src/nx/gpu/vk/pipeline.c
+@@ -1111,6 +1111,14 @@ VkPipeline vk_pipeline_try(VkPipeline h) {
+     Pipe* p = g_pstand[i / PSTAND_PAGE][i % PSTAND_PAGE];
+     return __atomic_load_n(&p->ready, __ATOMIC_ACQUIRE) ? p->p : VK_NULL_HANDLE;
+ }
++/* pikmin4-recomp patch: 1 while a worker still makes the pipeline a handle names (0 once it is made or failed) */
++int vk_pipeline_pending(VkPipeline h) {
++    u64 v = (u64)(uintptr_t)h;
++    if ((v & ~(u64)0xFFFFFFFFull) != PIPE_STANDIN) return 0;
++    u32 i = (u32)v - 1;
++    Pipe* p = g_pstand[i / PSTAND_PAGE][i % PSTAND_PAGE];
++    return !__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE);
++}
+ /* the pipeline a handle from vk_pipeline_get_deferred names once it is ready, else the handle: without waiting */
+ VkPipeline vk_pipeline_ready(VkPipeline h) {
+     u64 v = (u64)(uintptr_t)h;
+diff --git a/runtime/snxvk/src/nx/gpu/vk/record.c b/runtime/snxvk/src/nx/gpu/vk/record.c
+index 0633d33..7eb24ea 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/record.c
++++ b/runtime/snxvk/src/nx/gpu/vk/record.c
+@@ -324,13 +324,16 @@ extern int g_vk_async_pipes;
+ VkPipeline vk_pipeline_try(VkPipeline h);
+ static u64 g_rec_async_skips;
+ static int g_rec_async_skip;
++int vk_pipeline_pending(VkPipeline h);
+ static void bind_pipeline_run(const void* p) {
+     const BindPipelineArgs* x = p;
+     VkPipeline pipe;
+-    g_rec_async_skip = 0;
++    /* pikmin4-recomp patch: only a graphics bind decides if the draws after it are skipped while their pipeline is made
++       (a compute bind in between made them count as failed), and one that failed is told from one still being made */
++    if (x->bp == VK_PIPELINE_BIND_POINT_GRAPHICS) g_rec_async_skip = 0;
+     if (x->bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_vk_async_pipes) {
+         pipe = vk_pipeline_try(x->p);
+-        if (!pipe) {
++        if (!pipe && vk_pipeline_pending(x->p)) {
+             g_rec_async_skip = 1;
+             if (!g_rec_async_skips++) LOG("vulkan: async_shaders: draws skipped while their pipeline is made\n");
+         }
