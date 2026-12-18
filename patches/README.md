@@ -11,3 +11,7 @@ game code or data. Examples planned here:
 
 Each patch states the game version it targets (see `docs/PLAN.md`, "Game version"). A patch file may name an address
 and the new instruction or value; it must not contain blocks of the game's original code.
+
+Controllers (`0009`, `0010`): every pad SDL2 sees is read as player 1, by position as on a Switch: the right face button
+is A and the bottom one is B, also on Xbox and PlayStation pads (their A / Cross acts as Switch B). `controller_ab_swap=1`
+swaps A/B and X/Y. Rumble goes to all connected pads.
