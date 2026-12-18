@@ -1,0 +1,106 @@
+gpu_texture_lag=1 (off by default): a texture checked while the GPU still has results pending over its memory
+is hashed and uploaded from the bytes already landed (a frame or two old) instead of waiting for the GPU to
+finish the frame so far. The landing marks the memory written, so the next check takes the new bytes. The first
+upload of a texture still waits. Pikmin 4 at 60 rebuilt a 10 KB texture a compute pass writes every frame; that
+wait was ~8 ms of each frame (found by timing the renderer's waits on the GPU by caller).
+The maintainer's save at 60: ~36 -> ~41 fps, 1% low ~26 -> ~35 fps, frames over 25 ms ~340 -> ~35 per 10 s, same picture.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index a5e088d..9fedeb8 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -204,6 +204,13 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"forced_vsync")) g_opt_vsync=atoi(v);
+     else if(!strcmp(k,"game_fps")) g_opt_game_fps=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"frame_stats")) g_opt_frame_stats=atoi(v);   /* pikmin4-recomp patch */
++    else if(!strcmp(k,"gpu_texture_lag")){ if(atoi(v)==1){   /* pikmin4-recomp patch: read by texture.c */
++#ifdef _WIN32
++      _putenv("SNX_TEX_LAG=1");
++#else
++      setenv("SNX_TEX_LAG","1",1);
++#endif
++      } }
+     else if(!strcmp(k,"async_shaders")) g_opt_async_shaders=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"gpu_resident")){ if(atoi(v)==1){
+ #ifdef _WIN32
+@@ -269,6 +276,7 @@ static const IniOpt INI_PERF[]={
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
+   {"async_shaders","1","Vulkan: 1 = while a new shader is compiled for the first time its draws are skipped (an effect shows a few\n;   frames late, no freeze), 0 = wait for it (the game stops up to ~2 s). Compiled shaders are kept for later runs"},
+   {"gpu_resident","0","Experimental (restart to apply): 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
++  {"gpu_texture_lag","0","Experimental: 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster at 60 fps; effects driven that way lag a frame"},
+   {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+diff --git a/runtime/snxvk/src/nx/gpu/vk/buffer.c b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+index 8566c02..8cb3e44 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -715,10 +715,28 @@ static int out_meets(const GfxOut* o, u64 gva, u64 len, const RangePages* q, u64
+     out_spans(o, gva, len, *rmap, any_span, &hit);
+     return hit;
+ }
++/* pikmin4-recomp patch (gpu_texture_lag): set around a texture's check, a read of guest memory doesn't wait for the
++   GPU to finish results it still has pending there: the texture takes the bytes already landed (a frame or two old),
++   and the landing marks its memory written so the next check takes them */
++_Thread_local int g_vk_read_landed;
++u64 g_vk_lag_reads;
+ static void mem_need_reason(u64 gva, u64 len, int reason) {
+     RangePages q;
+     u64 local[16], *rmap = NULL;
+     if (!g_gfx_any || g_out_landing || !len) return;
++    if (g_vk_read_landed && reason == WB_READ) {
++        static u64 t;
++        u64 now = plat_ns();
++        g_vk_lag_reads++;
++        if (!t) t = now;
++        if (now - t >= 10000000000ull) {
++            LOG("vulkan: gpu_texture_lag: %llu texture checks in 10 s took landed bytes instead of waiting for the GPU\n",
++                (unsigned long long)g_vk_lag_reads);
++            g_vk_lag_reads = 0;
++            t = now;
++        }
++        return;
++    }
+     vk_lock();
+     if (reason != WB_MAP && !pend_hit(&g_out_pages, gva, len)) {
+         vk_unlock();
+diff --git a/runtime/snxvk/src/nx/gpu/vk/texture.c b/runtime/snxvk/src/nx/gpu/vk/texture.c
+index 14a1902..ff9e9bf 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/texture.c
++++ b/runtime/snxvk/src/nx/gpu/vk/texture.c
+@@ -407,13 +407,32 @@ static u64 mem_hash(u64 gva, u64 size) {
+     }
+     return h;
+ }
++/* pikmin4-recomp patch: gpu_texture_lag=1 (SNX_TEX_LAG), a texture checked while the GPU still has results pending
++   over it takes what has landed instead of waiting for the GPU to finish the frame so far: Pikmin 4 at 60 rebuilt a
++   10 KB texture a compute pass writes every frame, and the wait took ~8 ms of each frame */
++extern _Thread_local int g_vk_read_landed;
++static int tex_lag_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("SNX_TEX_LAG");
++        on = e && *e == '1';
++        if (on) LOG("vulkan: gpu_texture_lag: textures the GPU is still writing use what has landed\n");
++    }
++    return on;
++}
+ /* the texture's memory hashed again, and loaded again when that changed: 1 if it did */
+ static int tex_rehash(Surf* t) {
++    int lag = tex_lag_on() && t->upload_valid && !g_vk_read_landed;
++    if (lag) g_vk_read_landed = 1;
+     t->gw = gpu_mem_generation();
+     u64 hh = mem_hash(t->gva, t->size);
+-    if (hh == t->hash && t->upload_valid) return 0;
+-    if (tex_upload(t)) t->hash = hh; /* an incomplete upload keeps the old hash, so the next check retries it */
+-    return 1;
++    int r = 0;
++    if (hh != t->hash || !t->upload_valid) {
++        if (tex_upload(t)) t->hash = hh; /* an incomplete upload keeps the old hash, so the next check retries it */
++        r = 1;
++    }
++    if (lag) g_vk_read_landed = 0;
++    return r;
+ }
+ 
+ void vk_tex_note_writeback(Surf* t) {
