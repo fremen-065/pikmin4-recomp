@@ -1,0 +1,56 @@
+Compute dispatches that write color storage images are deferred like draws: the images keep the results on the GPU
+for later draws and dispatches instead of a vk_finish and an image readback per dispatch (Pikmin 4: ~25 a second).
+This runtime has no guest-memory traps, so CPU reads of those images would see old bytes; SNX_CS_IMAGES_LAND=1
+restores the old landing.
+
+diff --git a/runtime/snxvk/src/nx/gpu/vk/compute.c b/runtime/snxvk/src/nx/gpu/vk/compute.c
+index e3d2461..5f2d52a 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/compute.c
++++ b/runtime/snxvk/src/nx/gpu/vk/compute.c
+@@ -829,6 +829,34 @@ void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
+        (buffer.c's GfxOut), landed when the guest needs them or once their submit is done. Landing each one at once
+        took a vk_finish per dispatch, about 9 a frame in one game. Storage images still land at once (vk_surf_flush) */
+     int deferred = gfx && !storage_images;
++    /* pikmin4-recomp patch: a dispatch whose storage images are color surfaces is deferred too. Its images keep the
++       results on the GPU, as a draw's render targets do, and later draws and dispatches sample them there (the texture
++       cache keeps an image while its guest memory is unchanged); their memory isn't written back. Landing them took a
++       vk_finish and an image readback per dispatch: Pikmin 4 runs ~25 a second (a 533x300 image, 16xN ones), and the
++       GPU sat idle 12-24 ms a frame. This runtime has no guest-memory traps, so a CPU read of such an image would see
++       its old bytes: SNX_CS_IMAGES_LAND=1 restores the landing */
++    int gpu_images = 0;
++    {
++        static int land = -1;
++        if (land < 0) land = getenv("SNX_CS_IMAGES_LAND") != NULL;
++        if (gfx && storage_images && !land) {
++            u64 tb = ((u64)rc[0x55D] << 32) | rc[0x55E];
++            gpu_images = 1;
++            for (int j = 0; j < p->si.nimg && j < 8 && gpu_images; j++) {
++                u32 h = 0, tic[8];
++                if (p->si.img[j].type == 1) continue; /* buffer images defer as before (vk_defer_buffer_view) */
++                if (!cs_cb_read(p->si.img[j].bindless ? (p->si.img[j].bl_cbuf & 7) : (rc[0x982] & 7),
++                                p->si.img[j].cbuf_off * 4, &h)) {
++                    gpu_images = 0;
++                    break;
++                }
++                vk_gmem_words(tb + (h & 0xFFFFF) * 32ull, tic, 8);
++                Surf* t = vk_tex_from_tic(tic);
++                if (!t || t->f.depth) gpu_images = 0;
++            }
++            if (gpu_images) deferred = 1;
++        }
++    }
+     /* a read-only input inside a pending result of this batch is read from the arena on the GPU, after a barrier
+        (multi-pass skinning reads what the pass before wrote); any other overlap lands the results first */
+     i64 chain[16];
+@@ -1227,6 +1255,11 @@ rebind:
+         vk_buf_writable_commit();
+         for (i = 0; i < p->si.nimg && i < 8; i++)
+             if (bufimg_view[i]) vk_defer_buffer_view(bufimg_view[i]);
++        if (gpu_images) /* pikmin4-recomp patch: the images hold the new texels, on the GPU */
++            for (i = 0; i < p->si.nimg && i < 8; i++) {
++                if (images[i] && originals[i]) vk_surf_wrote(images[i]);
++                free(originals[i]);
++            }
+         g_vk_dispatches++;
+         vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+         return;
