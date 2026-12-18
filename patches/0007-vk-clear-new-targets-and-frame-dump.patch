@@ -1,0 +1,213 @@
+Vulkan renderer: new color render targets start as zeros, and a frame-capture tool (SNX_FRAME_DUMP).
+
+The clear removes NaN/inf texels that Unreal's bloom read past its dynamic-resolution region.
+SNX_FRAME_DUMP=<folder> with SNX_FRAME_MAP=N [SNX_FRAME_SPAN=k] saves each pass's targets as PFM files on the PC only.
+
+diff --git a/runtime/snxvk/src/nx/gpu/vk/render.c b/runtime/snxvk/src/nx/gpu/vk/render.c
+index 368b819..6dcba65 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -104,14 +104,46 @@ int vk_fmap_on(void);
+ int vk_fmap_on(void) {
+     static int at = -2;
+     if (at == -2) { const char* e = getenv("SNX_FRAME_MAP"); at = e ? atoi(e) : -1; }
+-    return at >= 0 && g_vk_present == (u32)at;
+-}
++    /* pikmin4-recomp patch: SNX_FRAME_SPAN=k covers presents N to N+k-1 (default 1) */
++    static int span = -1;
++    if (span < 0) { const char* e = getenv("SNX_FRAME_SPAN"); span = e && atoi(e) > 0 ? atoi(e) : 1; }
++    return at >= 0 && g_vk_present >= (u32)at && g_vk_present < (u32)at + (u32)span;
++}
++/* pikmin4-recomp patch: with SNX_FRAME_DUMP, each pass's targets are saved when the pass ends (renderer.c) */
++void vk_frame_dump_surf(Surf* s, const char* tag);
++static Surf* g_fmap_rt[9];
++static u32 g_fmap_n;
++static int g_fmap_drawn;
+ static void fmap_end(void) {
+     if (vk_fmap_on() && g_fmap_pass) LOG("framemap:   pass %d: %d draws\n", g_fmap_pass, g_fmap_draws);
++    if (vk_fmap_on() && g_fmap_draws) g_fmap_drawn = 1;
++}
++/* a target is saved when a pass that drew to it is followed by one that doesn't use it: once per run of passes */
++static void fmap_save_left(Surf** rt, Surf* zt, u32 n) {
++    char tag[64];
++    int changed = 0;
++    for (u32 i = 0; i < g_fmap_n; i++) {
++        Surf* s = g_fmap_rt[i];
++        int kept = !s || s == zt;
++        for (u32 k = 0; k < n && !kept; k++) kept = rt[k] == s;
++        if (kept) continue;
++        changed = 1;
++        if (!g_fmap_drawn) continue;
++        if (i < 8) snprintf(tag, sizeof tag, "p%03d_c%u", g_fmap_pass, i);
++        else if (g_fmap_rt[0]) snprintf(tag, sizeof tag, "p%03d_z", g_fmap_pass);
++        else continue; /* depth-only passes (shadows, the prepass): their depth is saved with a later pass */
++        vk_frame_dump_surf(s, tag);
++    }
++    if (changed) g_fmap_drawn = 0;
+ }
+ static void fmap_begin(Surf** rt, Surf* zt, u32 n) {
+     if (!vk_fmap_on()) return;
++    fmap_save_left(rt, zt, n);
+     g_fmap_pass++; g_fmap_draws = 0;
++    memset(g_fmap_rt, 0, sizeof g_fmap_rt);
++    for (u32 i = 0; i < n && i < 8; i++) g_fmap_rt[i] = rt[i];
++    g_fmap_rt[8] = zt;
++    g_fmap_n = 9;
+     for (u32 i = 0; i < n; i++)
+         if (rt[i]) LOG("framemap: pass %d color%u gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, i, (unsigned long long)rt[i]->gva, rt[i]->w, rt[i]->h, rt[i]->sw, rt[i]->sh, rt[i]->fkey);
+     if (zt) LOG("framemap: pass %d depth  gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, (unsigned long long)zt->gva, zt->w, zt->h, zt->sw, zt->sh, zt->fkey);
+diff --git a/runtime/snxvk/src/nx/gpu/vk/renderer.c b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+index b0c741e..62af5a4 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/renderer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+@@ -8,6 +8,7 @@
+    presents on the GPU thread (gpu/gpu.c), the menu's refresh on the main thread (vkr_refresh), screenshots on the
+    thread asking, and shader results landing on whichever thread reads their memory first. Acquiring a swapchain image
+    never waits for the display: with every image still on it or queued for it, that frame isn't shown (counted). */
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -754,6 +755,113 @@ static u64 surf_save(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, const c
+     }
+     return hash;
+ }
++/* pikmin4-recomp patch: SNX_FRAME_DUMP=folder with SNX_FRAME_MAP=N saves every pass's color and depth targets of present N
++   as they are when the pass ends, in their own values: a .pfm (float RGB, the PFM format) per target, and a log line
++   with each channel's minimum, maximum and mean, every texel of targets of 64 texels or less (exposure values). For
++   finding the step of a post-processing chain that goes wrong; the files stay where they are written. */
++static float dump_half(u32 h) {
++    u32 e = (h >> 10) & 31, m = h & 1023, s = h >> 15;
++    float v = e == 0 ? m / 16777216.0f : e == 31 ? (m ? 0.0f / 0.0f : 1e30f) : ldexpf(1.0f + m / 1024.0f, (int)e - 15);
++    return s ? -v : v;
++}
++static float dump_uf(u32 v, int mb) { /* the unsigned 11- and 10-bit floats of B10G11R11 */
++    u32 e = v >> mb, m = v & ((1u << mb) - 1);
++    return e == 0 ? ldexpf((float)m / (1u << mb), -14) : e == 31 ? 1e30f : ldexpf(1.0f + (float)m / (1u << mb), (int)e - 15);
++}
++static int dump_texel(VkFormat f, const u8* p, float* o) {
++    u32 w = (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
++    o[0] = o[1] = o[2] = 0; o[3] = 1;
++    switch (f) {
++        case VK_FORMAT_R16G16B16A16_SFLOAT:
++            for (int i = 0; i < 4; i++) o[i] = dump_half((u32)p[2 * i] | (u32)p[2 * i + 1] << 8);
++            return 8;
++        case VK_FORMAT_R32G32B32A32_SFLOAT: memcpy(o, p, 16); return 16;
++        case VK_FORMAT_R32_SFLOAT: memcpy(o, p, 4); return 4;
++        case VK_FORMAT_R16G16_SFLOAT:
++            o[0] = dump_half((u32)p[0] | (u32)p[1] << 8); o[1] = dump_half((u32)p[2] | (u32)p[3] << 8); return 4;
++        case VK_FORMAT_R16_SFLOAT: o[0] = dump_half((u32)p[0] | (u32)p[1] << 8); return 2;
++        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++            o[0] = dump_uf(w & 0x7ff, 6); o[1] = dump_uf((w >> 11) & 0x7ff, 6); o[2] = dump_uf(w >> 22, 5); return 4;
++        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
++            for (int i = 0; i < 4; i++) o[i] = p[i] / 255.0f;
++            return 4;
++        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
++            o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f; return 4;
++        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++            o[0] = (w & 1023) / 1023.0f; o[1] = ((w >> 10) & 1023) / 1023.0f; o[2] = ((w >> 20) & 1023) / 1023.0f;
++            o[3] = (w >> 30) / 3.0f; return 4;
++        case VK_FORMAT_R8_UNORM: o[0] = p[0] / 255.0f; return 1;
++        case VK_FORMAT_R8G8_UNORM: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
++        case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: memcpy(o, p, 4); o[1] = o[2] = o[0]; return 4;
++        default: return 0;
++    }
++}
++void vk_frame_dump_surf(Surf* s, const char* tag);
++void vk_frame_dump_surf(Surf* s, const char* tag) {
++    static const char* dir = (const char*)1;
++    if (dir == (const char*)1) dir = getenv("SNX_FRAME_DUMP");
++    if (!dir || !s || !s->img || s->type == VK_IMAGE_VIEW_TYPE_3D) return;
++    /* a target saved again only once drawn to since, and at most 200 files */
++    static Surf* seen[512];
++    static u32 seen_gen[512], nseen, nsaved;
++    for (u32 i = 0; i < nseen; i++)
++        if (seen[i] == s && seen_gen[i] == s->wgen) return;
++    if (nsaved >= 400) return;
++    if (nseen < 512) { seen[nseen] = s; seen_gen[nseen++] = s->wgen; }
++    nsaved++;
++    float t[4];
++    u8 zero[16] = {0};
++    int bpp = dump_texel(s->f.vk, zero, t);
++    u32 w = s->sw, h = s->sh;
++    if (!bpp || !w || !h || (u64)w * h > (8u << 20)) {
++        LOG("framedump: %s %llx %ux%u format %d not saved\n", tag, (unsigned long long)s->gva, w, h, (int)s->f.vk);
++        return;
++    }
++    VkBuffer buf;
++    u8* p = vk_readback_buffer((u64)w * h * (u32)bpp, &buf);
++    if (!p) return;
++    vk_render_end();
++    VkCommandBuffer cb = vk_cmd();
++    vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++    VkBufferImageCopy c = {.imageSubresource = {s->f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                           .imageExtent = {w, h, 1}};
++    rec_CmdCopyImageToBuffer(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
++    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                           .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                           .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
++                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
++    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
++    rec_CmdPipelineBarrier2(cb, &di);
++    vk_finish();
++    vk_readback_ready();
++    double mn[4] = {1e30, 1e30, 1e30, 1e30}, mx[4] = {-1e30, -1e30, -1e30, -1e30}, sum[4] = {0};
++    char fn[1100];
++    snprintf(fn, sizeof fn, "%s/%s.pfm", dir, tag);
++    FILE* f = fopen(fn, "wb");
++    if (f) fprintf(f, "PF\n%u %u\n-1.0\n", w, h);
++    for (u32 y = h; y-- > 0;) /* PFM rows go bottom to top */
++        for (u32 x = 0; x < w; x++) {
++            dump_texel(s->f.vk, p + ((u64)y * w + x) * (u32)bpp, t);
++            for (int k = 0; k < 4; k++) {
++                if (t[k] < mn[k]) mn[k] = t[k];
++                if (t[k] > mx[k]) mx[k] = t[k];
++                sum[k] += t[k];
++            }
++            if (f) fwrite(t, 4, 3, f);
++        }
++    if (f) fclose(f);
++    double n = (double)w * h;
++    LOG("framedump: %s %llx %ux%u format %d: min %g %g %g %g max %g %g %g %g mean %g %g %g %g\n", tag,
++        (unsigned long long)s->gva, w, h, (int)s->f.vk, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
++        sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n);
++    if (w * h <= 64)
++        for (u32 i = 0; i < w * h; i++) {
++            dump_texel(s->f.vk, p + (u64)i * (u32)bpp, t);
++            LOG("framedump: %s texel %u,%u = %g %g %g %g\n", tag, i % w, i / w, t[0], t[1], t[2], t[3]);
++        }
++}
++
+ /* the last presented frame as PPM (path.ppm), and a hash of its pixels */
+ static u64 vkr_screenshot(const char* path) {
+     vk_lock();
+diff --git a/runtime/snxvk/src/nx/gpu/vk/surface.c b/runtime/snxvk/src/nx/gpu/vk/surface.c
+index 135256a..8642244 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/surface.c
++++ b/runtime/snxvk/src/nx/gpu/vk/surface.c
+@@ -133,6 +133,24 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
+     int wrote = (s->access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
++    /* pikmin4-recomp patch: a new color render target starts as zeros. Its Vulkan memory is undefined (NaN and
++       infinite floats seen), where the console's would hold earlier, finite data. Unreal renders at a dynamic
++       resolution inside its targets and its bloom filters read a texel or two past that region: one NaN or inf there
++       spread through the blur and washed the whole picture out. */
++    if (s->layout == VK_IMAGE_LAYOUT_UNDEFINED && s->is_rt && !s->f.depth && layout != VK_IMAGE_LAYOUT_UNDEFINED &&
++        s->img) {
++        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
++        VkClearColorValue z = {{0, 0, 0, 0}};
++        vk_render_end();
++        vk_barrier(cb, s->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
++                   VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        rec_CmdClearColorImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &all);
++        s->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        s->stage = VK_PIPELINE_STAGE_2_CLEAR_BIT;
++        s->access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        wrote = 1;
++    }
+     if (s->layout == layout && !writes && !wrote) {
+         /* read after read in the same layout needs no barrier, unless the reader is in a stage the barrier that made
+            the last write visible didn't name (a copy after a blit read it): a barrier from the earlier readers
