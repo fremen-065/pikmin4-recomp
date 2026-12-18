@@ -1,0 +1,33 @@
+diff --git a/runtime/main.c b/runtime/main.c
+index 16bfc4e..3a11c96 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -571,11 +571,13 @@ int audren_update(SvcObj* o, IpcCtx* c){
+      wait for the whole debt across IPCs kept SMO's title voice and music silent on slow PCs */
+   swr_audio_begin_update(o,blocks);
+   float pcm[SWR_AUDIO_FRAMES*2];
++  /* pikmin4-recomp patch: a started audout owns the output, see swr_audout_started */
++  extern int swr_audout_started(void); int to_host=!swr_audout_started();
+   for(unsigned block=0;block<blocks;block++){
+     int active=swr_audio_mix(o,block && continuation?continuation:voices_in,nvoices,vstride,resources_in,vr,
+         eff_in+ef,ih[6],eff_in+ef+ih[6],ih[7],q,pcm);
+     o->u[7]=(u64)active;
+-    if(o->u[3]==0){ swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,block_end); o->u[6]+=5000000ull; block_end+=5000000ull; }
++    if(o->u[3]==0){ if(to_host) swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,block_end); o->u[6]+=5000000ull; block_end+=5000000ull; }
+   }
+   free(continuation);
+   {extern void audren_signal_ready(int); audren_signal_ready(o->u[3]==0 && o->u[6]<=guest_ns()); }
+diff --git a/runtime/svc_core.c b/runtime/svc_core.c
+index 6d86955..0d56929 100644
+--- a/runtime/svc_core.c
++++ b/runtime/svc_core.c
+@@ -760,6 +760,9 @@ static int aout_advance(AudOut* a, u64 now){
+   }
+   return moved;
+ }
++/* pikmin4-recomp patch: audout and audren share one output timeline. Wwise mixes to audout while UE keeps an audren
++   open too, so both pushed real time and audren blocked on the full queue (~2 s per game frame) */
++int swr_audout_started(void){ int s=0; pm_lock(&g_aout_lk); for(AudOut* a=g_aouts;a;a=a->next) if(a->started){ s=1; break; } pm_unlock(&g_aout_lk); return s; }
+ static void aout_tick(void){
+   extern u64 guest_ns(void); u64 now=guest_ns();
+   pm_lock(&g_aout_lk);

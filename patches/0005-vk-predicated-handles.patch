@@ -1,0 +1,73 @@
+diff --git a/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c b/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
+index 56f842f..255d5ca 100644
+--- a/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
++++ b/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
+@@ -1146,9 +1146,58 @@ static int direct_track_const(const u64* insn, u32 n, u32 index, u32 reg, u32* v
+     return 0;
+ }
+ 
++/* pikmin4-recomp patch: if-converted handles. UE's pixel shaders pick a texture or sampler handle under a predicate
++   (@P MOV r, c[..] then @P LOP.OR r, r, c[..]) and sample it in a branch taken on the same condition, with the register
++   holding something else (a float) on the other path. The last write before the sample is predicated and was rejected
++   once control crossed a branch. Take it when nothing between rewrites that predicate, no other write reaches the
++   sample around it, and the value it guards isn't itself a handle. */
++static int direct_writes_pred_n(u64 w, int op, u32 p) {
++    switch (op) {
++        case O_FSETP_R:
++        case O_FSETP_C:
++        case O_FSETP_I:
++        case O_ISETP_R:
++        case O_ISETP_C:
++        case O_ISETP_I:
++        case O_DSETP_R:
++        case O_DSETP_C:
++        case O_DSETP_I:
++        case O_PSETP: return B(w, 3, 3) == p || B(w, 0, 3) == p;
++        default: return direct_writes_pred(w, op);
++    }
++}
++
++static int direct_track_image_handle(const u64* insn, u32 n, u32 index, u32 reg, u32* bank, u32* off, int depth);
++
++static int direct_handle_def(const u64* insn, u32 n, u32 index, u32 reg, int depth) {
++    int r = direct_reaching_def(insn, n, index, reg);
++    u32 j, k, p, bank, off;
++    const Op* op = NULL;
++    if (r >= 0 || reg == 255 || depth > 6) return r;
++    for (j = index; j-- > 11;) {
++        if (!IDX_OK(j)) continue;
++        op = decode(insn[j]);
++        if (!op) return -1;
++        if (shader_writes_reg(insn[j], op->id, reg)) break;
++    }
++    if (j <= 11 || B(insn[j], 0, 8) != reg || B(insn[j], 16, 3) == 7) return -1;
++    p = B(insn[j], 16, 3);
++    for (k = j + 1; k < index; k++) {
++        const Op* o;
++        if (!IDX_OK(k)) continue;
++        o = decode(insn[k]);
++        if (!o || direct_writes_pred_n(insn[k], o->id, p)) return -1;
++    }
++    if (!direct_def_dominates(insn, n, j, index) && !direct_def_reaches_only(insn, n, j, index, reg)) return -1;
++    /* an OR or add into the register itself keeps its texture either way */
++    if (op->id != O_MOV_R && B(insn[j], 8, 8) != reg && direct_track_image_handle(insn, n, j, reg, &bank, &off, depth + 1))
++        return -1;
++    return (int)j;
++}
++
+ /* Resolve a register supplied image handle to the constant buffer word read in this basic block. */
+ static int direct_track_image_handle(const u64* insn, u32 n, u32 index, u32 reg, u32* bank, u32* off, int depth) {
+-    int j = depth > 6 ? -1 : direct_reaching_def(insn, n, index, reg);
++    int j = depth > 6 ? -1 : direct_handle_def(insn, n, index, reg, depth);
+     u64 w;
+     int op;
+     if (j < 0) return 0;
+@@ -1186,7 +1235,7 @@ static int direct_track_image_handle_pair(const u64* insn, u32 n, u32 index, u32
+     u32 rhs;
+     *bank2 = *off2 = 0;
+     if (direct_track_image_handle(insn, n, index, reg, bank, off, depth)) return 1;
+-    j = depth > 6 ? -1 : direct_reaching_def(insn, n, index, reg);
++    j = depth > 6 ? -1 : direct_handle_def(insn, n, index, reg, depth);
+     if (j < 0) return 0;
+     w = insn[j];
+     op = decode(w)->id;

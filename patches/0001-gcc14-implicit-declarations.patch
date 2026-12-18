@@ -1,0 +1,27 @@
+diff --git a/runtime/gpu_gl.c b/runtime/gpu_gl.c
+index e4ba532..6bc7161 100644
+--- a/runtime/gpu_gl.c
++++ b/runtime/gpu_gl.c
+@@ -8,6 +8,10 @@
+ #include <time.h>
+ #include <math.h>
+ #include "glfn.h"
++/* pikmin4-recomp patch: GL 1.0 export of opengl32, used by the F5 trace; GCC 14+ rejects the implicit call */
++#ifdef _WIN32
++void __stdcall glGetTexParameteriv(unsigned target, unsigned pname, int *params);
++#endif
+ #include "shader.h"
+ 
+ int g_gl=0;                     /* active renderer */
+diff --git a/runtime/plat.c b/runtime/plat.c
+index 61f1f88..b9c0ef9 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -323,6 +323,7 @@ int plat_addr_module(u64 a, char* name, int n, u64* off){ HMODULE hm=NULL;
+    dimmed game, Hind font, cyan buttons). typing uses the PC keyboard, any layout. Enter = OK, Esc = keep the
+    default text. returns the length in UTF-16 units, -1 = keep the default */
+ #include "swkbd_font.h"
++#include <math.h>   /* pikmin4-recomp patch: GCC 14+ rejects the implicit sinf */
+ static struct { wchar_t txt[1024]; int n, max, all, res, hover, tick; float s; HFONT fb, fh; } KB;
+ #define KB_W 680
+ #define KB_H 268
