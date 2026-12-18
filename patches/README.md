@@ -3,7 +3,10 @@
 Our own changes to Pikmin 4's behaviour, written as **code hooks against addresses or symbols**, never as copies of
 game code or data. Examples planned here:
 
-- `fps60/`: raise the game's frame cap from 30 to 60 and fix logic that assumes a 30 fps step.
+- `fps60`: done as `0008-game-fps60-option.patch` (runtime option `game_fps=60`, default 30). Pikmin 4 1.0.0 caps
+  itself twice: Unreal's fixed frame rate (30.0, so each frame steps the game 1/30 s) and the render thread's sync
+  interval (2). Both are raised in memory. Because the step is fixed, the game runs slower than real time whenever a
+  frame takes over 16.7 ms: in the tutorial it reaches about 32 FPS, so 60 needs more speed first (see docs/PLAN.md).
 - `resolution/`: let the dynamic-resolution and render-target sizes follow the runtime's `resolution` scale.
 
 Each patch states the game version it targets (see `docs/PLAN.md`, "Game version"). A patch file may name an address
