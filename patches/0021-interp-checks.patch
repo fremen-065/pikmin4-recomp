@@ -1,0 +1,250 @@
+Interpreter checks: tests/interp_diff.py runs every instruction table entry both ways (the recompiled C with constant
+fields and the interpreter's step function) from the same random state and compares next pc, registers, flags,
+vector registers, FP status and memory; --paint fills the stack differently before each side to catch reads of
+unset locals. Result: no difference except which NaN FMUL/FMLA/FMLS by element return (payload/sign only).
+Debug options in main.c: SNX_INTERP_FORCE=<address list> runs those compiled functions in the interpreter (dispatch
+entries cleared, host function starts redirected), SNX_INTERP_FORCE_CONTAINING=1 picks the function around each
+address, SNX_DUMP_ENTRIES=<file> writes every compiled entry point and exits (compare two recompiles).
+Used to show that the missing pieces of the maintainer's character (2026-12-19) didn't come from the interpreter.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index 9fedeb8..36e8436 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -442,12 +442,55 @@ static int load_code(void){
+ #endif
+   g_mod=f(); return 0; }
+ 
++/* pikmin4-recomp patch: interp_force (debug). SNX_INTERP_FORCE=<file of guest addresses, one hex per line, like
++   the .hints file>: the compiled functions starting there run in the interpreter instead. Their dispatch entries are
++   cleared (indirect calls, branches inside the interpreter) and the start of each host function is overwritten with a
++   jump to the interpreter (direct calls from compiled code; same signature, e = the entry pc). Used to tell an
++   interpreter bug (or the interpreter's slowness) apart from other causes with a build where the code is compiled.
++   SNX_INTERP_FORCE_CONTAINING=1: each listed address picks the compiled function around it instead.
++   SNX_DUMP_ENTRIES=<file>: writes "function-start entry" for every compiled entry point and exits; two builds'
++   dumps show which functions the recompile split differently (the ones whose entry sets differ). */
++static int fnp_cmp(const void* a, const void* b){ size_t x=*(const size_t*)a, y=*(const size_t*)b; return x<y? -1 : x>y; }
++typedef struct { size_t fn; u64 a; } FnEnt;
++static int fnent_cmp(const void* x, const void* y){ const FnEnt *p=x, *q=y; return p->fn<q->fn? -1 : p->fn>q->fn? 1 : p->a<q->a? -1 : p->a>q->a; }
++static void interp_force(u64 n){
++  const char* dp=getenv("SNX_DUMP_ENTRIES");   /* "function-start leader" per line, then exit: compare two builds */
++  if(dp && *dp){ u32 ne=g_mod->nentries; FnEnt* e=malloc((ne?ne:1)*sizeof *e);
++    for(u32 i=0;i<ne;i++){ e[i].fn=(size_t)g_mod->entry_fn[i]; e[i].a=g_mod->entry_addr[i]; }
++    qsort(e,ne,sizeof *e,fnent_cmp); FILE* o=fopen(dp,"w");
++    if(o){ u64 st=0; for(u32 i=0;i<ne;i++){ if(!i || e[i].fn!=e[i-1].fn) st=e[i].a; fprintf(o,"%llx %llx\n",(unsigned long long)st,(unsigned long long)e[i].a); } fclose(o); }
++    exit(0); }
++  const char* fp=getenv("SNX_INTERP_FORCE"); if(!fp || !*fp) return;
++  FILE* f=fopen(fp,"r"); if(!f){ LOG("interp_force: can't open %s\n",fp); return; }
++  size_t cap=256, nf=0; size_t* fs=malloc(cap*sizeof *fs); char ln[64];
++  const char* ce=getenv("SNX_INTERP_FORCE_CONTAINING"); int containing= ce && *ce=='1';
++  while(fgets(ln,sizeof ln,f)){ u64 a=strtoull(ln,NULL,16);
++    if(a<g_code_lo || a>=g_code_hi || (a&3)) continue;
++    if(containing){ u64 k=(a-g_code_lo)/4, lim= k>16384? k-16384 : 0; while(k>lim && !g_disp[k]) k--; a=g_code_lo+k*4; }  /* the compiled function around it */
++    if(!g_disp[(a-g_code_lo)/4]) continue;
++    if(nf==cap){ cap*=2; fs=realloc(fs,cap*sizeof *fs); } fs[nf++]=(size_t)g_disp[(a-g_code_lo)/4]; }
++  fclose(f);
++  qsort(fs,nf,sizeof *fs,fnp_cmp);
++  u64 z=0; for(u64 i=0;i<n;i++) if(g_disp[i]){ size_t v=(size_t)g_disp[i]; if(bsearch(&v,fs,nf,sizeof *fs,fnp_cmp)){ g_disp[i]=0; z++; } }
++  u32 patched=0;
++#if defined(_WIN32) && defined(__x86_64__)
++  for(size_t i=0;i<nf;i++){ if(i && fs[i]==fs[i-1]) continue;
++    u8* p=(u8*)fs[i]; DWORD old;
++    if(!VirtualProtect(p,12,PAGE_EXECUTE_READWRITE,&old)) continue;
++    u64 t=(u64)(size_t)swr_interp_entry; p[0]=0x48; p[1]=0xB8; memcpy(p+2,&t,8); p[10]=0xFF; p[11]=0xE0;   /* movabs rax,t; jmp rax */
++    VirtualProtect(p,12,old,&old); FlushInstructionCache(GetCurrentProcess(),p,12); patched++; }
++#endif
++  LOG("interp_force: %u listed functions run in the interpreter (%llu dispatch entries cleared, %u function starts redirected)\n",
++      (unsigned)nf,(unsigned long long)z,patched);
++  free(fs); }
++
+ static void build_dispatch(void){
+   g_code_lo=g_mod->code_lo; g_code_hi=g_mod->code_hi;
+   u64 n=(g_code_hi-g_code_lo)/4;
+   g_disp=calloc(n?n:1,sizeof(GuestFn));
+   for(u32 i=0;i<g_mod->nentries;i++){ u64 a=g_mod->entry_addr[i]; if(a>=g_code_lo && a<g_code_hi) g_disp[(a-g_code_lo)/4]=g_mod->entry_fn[i]; }
+   swr_interp_entry=g_mod->interp;
++  interp_force(n);
+ }
+ 
+ void services_init(void){
+diff --git a/tests/interp_diff.py b/tests/interp_diff.py
+new file mode 100644
+index 0000000..d89772c
+--- /dev/null
++++ b/tests/interp_diff.py
+@@ -0,0 +1,175 @@
++# pikmin4-recomp patch: interpreter vs recompiled code, instruction by instruction.
++# The interpreter (codegen.gen_interp) runs code the recompile didn't cover, from the same instruction table as the
++# recompiled code but with fields read at run time. A difference between the two would only show in a game as wrong
++# results in code a play session reached before the next recompile, so it's checked here instead.
++# This generates random encodings of every table entry, the C each way (a64.emit_static with constant fields,
++# swr_step from gen_interp(step_mode=True)), runs both from the same random CPU state and memory, and reports every
++# encoding whose next pc, registers, flags, vector registers, FP status or memory differ. Branches compare the next
++# pc and the link register. SIMD_DP compares the forms the recompile inlines (a64.fast_simd) with swr_simd.
++#   python tests/interp_diff.py [--per N] [--reps N] [--seed S] [--cc gcc] [--only NAME] [--nan] [--paint]
++# --paint also takes every other AdvSIMD form (both sides call swr_simd) and fills the stack differently before each
++# side: a read of an unset local shows as a difference. Not covered: LDR literal (reads at pc), SVC/BRK/HINT/MRS/MSR
++# that call the runtime, the interpreter's own dispatch (calls, returns into compiled code).
++# Results (2026-12-19): ~4,800 encodings x 8-16 states, and ~5,100 with --paint: no difference. With --nan, inlined
++# FMUL/FMLA/FMLS by element pick a different NaN than swr_simd (x86 operand order, default NaN sign), and neither
++# always matches ARM's NaN rules; only the NaN's payload/sign differs, never NaN vs number.
++# Exit code 0 when nothing differs.
++import argparse, os, random, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++import a64, codegen  # noqa: E402
++
++PC = 0x80001000
++MEMSZ = 8 << 20  # register-offset loads reach base + (index << 4)
++
++
++# control flow: the recompiled form as "return next pc", the interpreter's step mode returns it too
++BRANCH = {
++    'b': lambda r: 'return %s;' % r[1],
++    'bc': lambda r: 'if(%s) return %s; return 0x%XULL;' % (r[1], r[2], PC + 4),
++    'bl': lambda r: '{ u64 t_=%s; c->x[30]=0x%XULL; return t_; }' % (r[1], PC + 4),
++    'blr': lambda r: '{ u64 t_=%s; c->x[30]=0x%XULL; return t_; }' % (r[1], PC + 4),
++    'br': lambda r: 'return %s;' % r[1],
++    'ret': lambda r: 'return %s;' % r[1],
++}
++
++
++def pick_tests(per, seed, only, paint=False):
++    rnd = random.Random(seed)
++    tests = []
++    for i, (name, m, v, spec, fn) in enumerate(a64.TABLE):
++        if only and only not in name: continue
++        seen = set()
++        # SIMD_DP: the recompile inlines the common AdvSIMD forms (a64.fast_simd), the interpreter runs every form
++        # through swr_simd: only encodings fast_simd takes compare two implementations, and they are sparse
++        fast = name == 'SIMD_DP' and not paint
++        for _ in range(per * (40000 if fast else 4)):
++            if len(seen) >= (per * 40 if fast else per): break
++            w = (rnd.getrandbits(32) & ~m & 0xFFFFFFFF) | v
++            if w in seen or a64.decode(w) != i: continue
++            if fast and not a64.fast_simd(a64.G(True, w, PC)): continue
++            simd_all = paint and name.startswith('SIMD')
++            try:
++                r = a64.emit_static(w, PC)
++            except Exception:
++                continue
++            if r is None: continue
++            if isinstance(r, tuple):
++                if r[0] not in BRANCH: continue
++                r = BRANCH[r[0]](r)
++            elif simd_all and 'UNDEF()' in r and 'c->rt' not in r and 'goto' not in r:
++                r = r.replace('UNDEF()', '{ g_undef_a=1; return 0x%XULL; }' % PC) + ' return 0x%XULL;' % (PC + 4)
++            elif 'c->rt' in r or 'UNDEF' in r or 'goto' in r: continue
++            else:
++                r = r + ' return 0x%XULL;' % (PC + 4)
++            if name == 'LDR_LIT': continue  # reads at pc, outside the test's memory
++            seen.add(w)
++            mem = 2 if name in ('LDSTX', 'SIMD_LDST', 'SIMD_LDST1') else any(s in r for s in ('MP(', 'RD', 'WR', 'excl'))  # 2: aligned (atomics)
++            tests.append((name, w, r, mem))
++    return tests
++
++
++def gen_c(tests, seed):
++    L = ['#include <stdio.h>', '#include <stdlib.h>', '#include <string.h>', '#include "cpu.h"', '#include "cpu_helpers.c"',
++         'GuestFn swr_interp_entry;', 'static int g_undef, g_undef_a;',
++         'static void t_undef(CPU* c, u64 pc, u32 w){ (void)c; (void)pc; (void)w; g_undef=1; }',
++         'static void t_fpcr(CPU* c){ (void)c; }',
++         'static const RtAPI RT={0,t_undef,0,0,0,t_fpcr,0,0};',
++         codegen.gen_interp(step_mode=True)]
++    for k, (name, w, r, mem) in enumerate(tests):
++        L.append('static u64 S_%d(CPU* RESTRICT c){ u8* const M=c->mem; (void)M; %s }' % (k, r))
++    L.append('typedef u64 (*SF)(CPU* RESTRICT);')
++    L.append('static const SF SFN[%d]={%s};' % (len(tests), ','.join('S_%d' % k for k in range(len(tests)))))
++    L.append('static const u32 W[%d]={%s};' % (len(tests), ','.join('0x%08Xu' % t[1] for t in tests)))
++    L.append('static const u8 ISMEM[%d]={%s};' % (len(tests), ','.join(str(int(t[3])) for t in tests)))
++    L.append('static const char* NM[%d]={%s};' % (len(tests), ','.join('"%s"' % t[0] for t in tests)))
++    L.append(r'''
++static u64 rs;
++static u64 rnd(void){ rs^=rs<<13; rs^=rs>>7; rs^=rs<<17; return rs; }
++static const u32 F32S[]={0,0x80000000u,0x3F800000u,0xBF800000u,0x7F800000u,0xFF800000u,0x7FC00000u,0x7F800001u,0x00000001u,0x007FFFFFu,0x3F000000u,0x40490FDBu,0x4B000000u,0x3EAAAAABu,0x5F000000u,0xCF000000u};
++static const u64 F64S[]={0,0x8000000000000000ull,0x3FF0000000000000ull,0xBFF8000000000000ull,0x7FF0000000000000ull,0x7FF8000000000000ull,0x7FF0000000000001ull,0x0000000000000001ull,0x3FE0000000000000ull,0x43E0000000000000ull,0xC3E0000000000000ull,0x400921FB54442D18ull};
++static float rf(void){ float f; u32 u; int k=(int)(rnd()%4); if(k==0) u=F32S[rnd()%16]; else { f=(float)((i64)(rnd()%2000001)-1000000)/(float)(1+rnd()%1000); memcpy(&u,&f,4); }
++#ifdef NONAN
++  if((u&0x7F800000u)==0x7F800000u && (u&0x7FFFFFu)) u=0x3F800000u;
++#endif
++  memcpy(&f,&u,4); return f; }
++static u64 nn(u64 d){
++#ifdef NONAN
++  d&=~0x4000000040000000ull;
++#endif
++  return d; }
++static void fill(CPU* c, int mem, int variant){
++  for(int i=0;i<32;i++){
++    if(mem) c->x[i]=0x1000+(rnd()%0x4000)*(mem==2 || rnd()%4? 16 : 1);
++    else switch(rnd()%6){ case 0: c->x[i]=rnd()%64; break; case 1: c->x[i]=(u64)-(i64)(rnd()%64); break; case 2: c->x[i]=(u32)rnd(); break; default: c->x[i]=rnd(); }
++  }
++  for(int i=0;i<32;i++) switch((rnd()+variant)%4){
++    case 0: for(int k=0;k<2;k++) c->v[i].d[k]=nn(rnd()); break;
++    case 1: for(int k=0;k<4;k++) c->v[i].f[k]=rf(); break;
++    case 2: for(int k=0;k<2;k++) c->v[i].d[k]=nn(F64S[rnd()%12]); break;
++    default: for(int k=0;k<2;k++){ double d=(double)((i64)(rnd()%2000001)-1000000)/(double)(1+rnd()%1000); memcpy(&c->v[i].d[k],&d,8); } }
++  u32 f=(u32)rnd(); c->n=f&1; c->z=(f>>1)&1; c->cf=(f>>2)&1; c->vf=(f>>3)&1;
++  c->fpcr= variant==3? (1u<<24) : 0; c->fpsr=0;
++  c->excl_addr=c->x[rnd()%32]&~15ull; c->excl_val=rnd(); c->excl_val2=rnd(); c->excl_size=8; c->excl_on=(u32)(rnd()&1);
++}
++__attribute__((noinline)) static void paint(u8 v){ volatile u8 buf[16384]; for(int i=0;i<(int)sizeof buf;i++) buf[i]=v; }
++static void dis(const char* what, const u8* a, const u8* b, size_t n){
++  for(size_t i=0;i<n;i++) if(a[i]!=b[i]){ printf("   %s differs at byte %u: recompiled %02x, interpreter %02x\n",what,(unsigned)i,a[i],b[i]); return; }
++}
++int main(int argc, char** argv){
++  int reps= argc>1? atoi(argv[1]) : 8, bad=0, badenc=0; setvbuf(stdout,0,_IONBF,0); int trace= argc>2;
++  u8* m0=malloc(@MEMSZ@); u8* ma=malloc(@MEMSZ@); u8* mb=malloc(@MEMSZ@);
++  rs=0x9E3779B97F4A7C15ull^@SEED@; for(int i=0;i<@MEMSZ@;i++) m0[i]=(u8)rnd();
++  for(int k=0;k<@NT@;k++){
++    int fails=0; if(trace) printf("%d %s %08x\n",k,NM[k],W[k]);
++    for(int r=0;r<reps;r++){
++      CPU a, b, a0; memset(&a,0,sizeof a); fill(&a,ISMEM[k],r%4); a.rt=&RT; b=a; a0=a;
++      if(ISMEM[k]){ memcpy(ma,m0,@MEMSZ@); memcpy(mb,m0,@MEMSZ@); }
++      a.mem=ma; b.mem=mb; g_undef=0; g_undef_a=0;
++      paint(0xA5); u64 na=SFN[k](&a);
++      paint(0x5A); u64 np=swr_step(&b,W[k],0x@PC@ULL);
++      a.mem=b.mem=0;
++      int d= memcmp(&a,&b,sizeof a)!=0 || np!=na || g_undef!=g_undef_a || (ISMEM[k] && memcmp(ma,mb,@MEMSZ@)!=0);
++      if(d){ fails++; if(fails==1){ printf("%-12s %08x: differs (run %d)%s%s\n",NM[k],W[k],r,np!=na?" next pc":"",g_undef?" interpreter: undefined":"");
++          dis("x",(u8*)a.x,(u8*)b.x,sizeof a.x); dis("nzcv",(u8*)&a.n,(u8*)&b.n,16); dis("v",(u8*)a.v,(u8*)b.v,sizeof a.v);
++          dis("fpsr",(u8*)&a.fpsr,(u8*)&b.fpsr,4); dis("excl",(u8*)&a.excl_addr,(u8*)&b.excl_addr,32); if(ISMEM[k]) dis("memory",ma,mb,@MEMSZ@);
++          if(memcmp(a.v,b.v,sizeof a.v)){ u32 w=W[k]; int rr[3]={(int)(w&31),(int)((w>>5)&31),(int)((w>>16)&31)}; const char* rn[3]={"rd","rn","rm"};
++            for(int q=0;q<3;q++) printf("   in  %s=v%-2d %016llx %016llx\n",rn[q],rr[q],(unsigned long long)a0.v[rr[q]].d[1],(unsigned long long)a0.v[rr[q]].d[0]);
++            for(int q=0;q<32;q++) if(memcmp(&a.v[q],&b.v[q],16)) printf("   out v%-2d recompiled %016llx %016llx, interpreter %016llx %016llx\n",q,
++              (unsigned long long)a.v[q].d[1],(unsigned long long)a.v[q].d[0],(unsigned long long)b.v[q].d[1],(unsigned long long)b.v[q].d[0]); } } }
++    }
++    if(fails){ bad+=fails; badenc++; }
++  }
++  printf("%d encodings, %d differ (%d runs)\n",@NT@,badenc,bad);
++  return badenc!=0;
++}'''.replace('@MEMSZ@', str(MEMSZ)).replace('@SEED@', str(seed)).replace('@NT@', str(len(tests))).replace('@PC@', '%X' % PC))
++    return '\n'.join(L) + '\n'
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('--per', type=int, default=24, help='encodings per table entry')
++    ap.add_argument('--reps', type=int, default=8, help='random states per encoding')
++    ap.add_argument('--seed', type=int, default=1)
++    ap.add_argument('--cc', default='gcc')
++    ap.add_argument('--only', default='')
++    ap.add_argument('--nan', action='store_true', help='also NaN inputs (NaN payload/sign choice differs, see the notes)')
++    ap.add_argument('--paint', action='store_true', help='every SIMD form, stack filled differently before each side: finds reads of unset locals')
++    ap.add_argument('--keep', default='', help='write the C here and keep it')
++    a = ap.parse_args()
++    tests = pick_tests(a.per, a.seed, a.only, a.paint)
++    src = gen_c(tests, a.seed)
++    d = tempfile.mkdtemp(prefix='interp_diff_')
++    c = a.keep or os.path.join(d, 'interp_diff.c')
++    exe = os.path.join(d, 'interp_diff.exe')
++    open(c, 'w').write(src)
++    print('%d encodings of %d table entries' % (len(tests), len({t[0] for t in tests})), flush=True)
++    cmd = [a.cc, '-O1'] + ([] if a.nan else ['-DNONAN']) + [ '-fwrapv', '-fno-strict-aliasing', '-w', '-I', os.path.join(ROOT, 'runtime'), c, '-o', exe, '-lm']
++    r = subprocess.run(cmd)
++    if r.returncode: sys.exit('compile failed')
++    sys.exit(subprocess.run([exe, str(a.reps)]).returncode)
++
++
++if __name__ == '__main__':
++    main()
