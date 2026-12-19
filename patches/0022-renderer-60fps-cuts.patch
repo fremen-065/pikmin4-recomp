@@ -1,0 +1,235 @@
+60 fps renderer cuts. Pikmin 4's field scene at game_fps=60 (the maintainer's save, 1600x900): ~46.5 -> ~58 fps, 1% low
+~40 -> ~45; half resolution gave only ~48 before, so the GPU wasn't the limit, the renderer thread was.
+- nvdrv.c: gmmu_aliases looks up the GPU mappings of a guest range through an index by guest address (rebuilt after
+  a map/unmap, a few per second in play) instead of walking every run: was ~13% of the renderer thread.
+- device.c: vk_lock's hold count is a plain variable only the holder touches instead of a _Thread_local, which
+  MinGW emulates (__emutls_get_address on each access): was ~15% of the renderer thread with the options below on.
+- main.c: gpu_resident and gpu_texture_lag take "auto" (the new default): on with game_fps=60 (+~5 fps), off at 30.
+- plat.c: SNX_PROF_FROM=<s> makes the profiler count from that second on (profile a scene, not the menus).
+
+diff --git a/runtime/main.c b/runtime/main.c
+index 36e8436..1667a5e 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -181,6 +181,27 @@ static void ini_store(const char* k, const char* v){ for(int i=0;i<g_ini_n;i++)
+ 
+ static const char* ini_get(const char* k, const char* def){ for(int i=0;i<g_ini_n;i++) if(!strcmp(g_ini_k[i],k)) return g_ini_v[i]; return def; }
+ 
++/* pikmin4-recomp patch: gpu_resident / gpu_texture_lag, 1 on, 0 off, auto (-1) = on with game_fps=60, where they
++   save ~5 fps; at 30 the game's frame wait hides what they save. Applied after the whole file, as game_fps can come
++   after them. The renderer reads them from the environment, gpu_resident only at startup */
++static int g_opt_tex_lag=-1, g_opt_gpu_res=-1;
++static void ini_gpu_modes(void){
++  extern int g_opt_game_fps; static int done_lag, done_res;
++  int lag= g_opt_tex_lag==1 || (g_opt_tex_lag<0 && g_opt_game_fps==60), res= g_opt_gpu_res==1 || (g_opt_gpu_res<0 && g_opt_game_fps==60);
++  if(lag && !done_lag){ done_lag=1;
++#ifdef _WIN32
++    _putenv("SNX_TEX_LAG=1");
++#else
++    setenv("SNX_TEX_LAG","1",1);
++#endif
++  }
++  if(res && !done_res){ done_res=1;
++#ifdef _WIN32
++    _putenv("SNX_GPU_RESIDENT=1"); _putenv("SWR_WW=1");
++#else
++    setenv("SNX_GPU_RESIDENT","1",1); setenv("SWR_WW","1",1);
++#endif
++  } }
+ static void ini_apply(const char* k, const char* v){
+     if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
+     else if(!strcmp(k,"language")) g_opt_lang=atoi(v);
+@@ -204,21 +225,9 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"forced_vsync")) g_opt_vsync=atoi(v);
+     else if(!strcmp(k,"game_fps")) g_opt_game_fps=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"frame_stats")) g_opt_frame_stats=atoi(v);   /* pikmin4-recomp patch */
+-    else if(!strcmp(k,"gpu_texture_lag")){ if(atoi(v)==1){   /* pikmin4-recomp patch: read by texture.c */
+-#ifdef _WIN32
+-      _putenv("SNX_TEX_LAG=1");
+-#else
+-      setenv("SNX_TEX_LAG","1",1);
+-#endif
+-      } }
++    else if(!strcmp(k,"gpu_texture_lag")) g_opt_tex_lag= !strcmp(v,"auto")? -1 : atoi(v);   /* pikmin4-recomp patch: ini_gpu_modes */
+     else if(!strcmp(k,"async_shaders")) g_opt_async_shaders=atoi(v);   /* pikmin4-recomp patch */
+-    else if(!strcmp(k,"gpu_resident")){ if(atoi(v)==1){
+-#ifdef _WIN32
+-      _putenv("SNX_GPU_RESIDENT=1"); _putenv("SWR_WW=1");
+-#else
+-      setenv("SNX_GPU_RESIDENT","1",1); setenv("SWR_WW","1",1);
+-#endif
+-    } }   /* pikmin4-recomp patch: read at startup (write tracking needs it before guest memory is made) */
++    else if(!strcmp(k,"gpu_resident")) g_opt_gpu_res= !strcmp(v,"auto")? -1 : atoi(v);   /* pikmin4-recomp patch: ini_gpu_modes */
+     else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+     else if(!strcmp(k,"shader_thread")){ extern int g_opt_shader_thread; g_opt_shader_thread=atoi(v); }
+     else if(!strcmp(k,"driver_exclusive")){ g_opt_drv_excl= !strcmp(v,"auto")? -1 : atoi(v); }
+@@ -240,7 +249,7 @@ void ini_load(const char* path){
+     { char* ve=v+strlen(v); while(ve>v && (ve[-1]==' '||ve[-1]=='\t')) *--ve=0; }
+     if(!strcmp(k,"vsync")) continue;   /* removed option */
+     const char* kn=ini_norm(k); ini_store(kn,v); ini_apply(kn,v); }
+-  fclose(f); }
++  fclose(f); ini_gpu_modes(); }
+ 
+ /* rewrite the ini on every start: sorted, all keys, with help text */
+ typedef struct { const char* key; const char* def; const char* help; } IniOpt;
+@@ -275,8 +284,8 @@ static const IniOpt INI_PERF[]={
+   {"fps_limit","1","1 = 60 FPS, 30 = cap displayed frames at 30 while the game keeps its 60 Hz update rate, 0 = unlimited. F4 toggles between 60 and unlimited"},
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
+   {"async_shaders","1","Vulkan: 1 = while a new shader is compiled for the first time its draws are skipped (an effect shows a few\n;   frames late, no freeze), 0 = wait for it (the game stops up to ~2 s). Compiled shaders are kept for later runs"},
+-  {"gpu_resident","0","Experimental (restart to apply): 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
+-  {"gpu_texture_lag","0","Experimental: 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster at 60 fps; effects driven that way lag a frame"},
++  {"gpu_resident","auto","auto = on with game_fps=60, off at 30. Restart to apply. 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
++  {"gpu_texture_lag","auto","auto = on with game_fps=60, off at 30. 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster at 60 fps; effects driven that way lag a frame"},
+   {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+diff --git a/runtime/nvdrv.c b/runtime/nvdrv.c
+index a91c21b..a2a1b13 100644
+--- a/runtime/nvdrv.c
++++ b/runtime/nvdrv.c
+@@ -40,17 +40,53 @@ extern void snxvk_submit(const void*,u32,u32,u32,u32,u32,u32);
+    mapped at several GPU addresses and a CPU write has to reach all of them. kept with the page table, under g_runs_lk */
+ typedef struct { u64 gva, cpu, size; } GRun;
+ static GRun* g_runs; static u32 g_nruns, g_capruns; static PMutex g_runs_lk;
+-static void runs_push(GRun r){ if(g_nruns==g_capruns){ g_capruns=g_capruns? g_capruns*2 : 256; g_runs=realloc(g_runs,g_capruns*sizeof *g_runs); } g_runs[g_nruns++]=r; }
++static int astale=1;
++static void runs_push(GRun r){ astale=1; if(g_nruns==g_capruns){ g_capruns=g_capruns? g_capruns*2 : 256; g_runs=realloc(g_runs,g_capruns*sizeof *g_runs); } g_runs[g_nruns++]=r; }
+ static void runs_cut(u64 gva, u64 size){   /* drop [gva, gva+size), keeping what the cut runs have outside it */
+-  u64 e=gva+size;
++  u64 e=gva+size; astale=1;
+   for(u32 i=0;i<g_nruns;){ GRun r=g_runs[i]; u64 re=r.gva+r.size;
+     if(re<=gva || r.gva>=e){ i++; continue; }
+     g_runs[i]=g_runs[--g_nruns];
+     if(r.gva<gva) runs_push((GRun){r.gva,r.cpu,gva-r.gva});
+     if(re>e) runs_push((GRun){e,r.cpu+(e-r.gva),re-e}); } }
++/* pikmin4-recomp patch: gmmu_aliases through an index by guest address instead of a walk over every run (thousands
++   in Pikmin 4, called for each page the renderer stamps or tracks: ~13% of the renderer thread at 60 fps).
++   The run starts and ends cut guest memory into intervals [ab[i], ab[i+1]); ac[af[i]..af[i+1]) are the runs over
++   interval i. Rebuilt on the first query after a map or unmap (a few per second in play). A run over several
++   intervals is reported once (aseen). Too many cover entries (big overlapping runs): the plain walk */
++static u64* ab; static u32 *af, *ac, *aseen; static u32 anb, acap_b, acap_c, acap_r, aquery; static int aidx;
++static int u64_cmp(const void* a, const void* b){ u64 x=*(const u64*)a, y=*(const u64*)b; return x<y? -1 : x>y; }
++static u32 ab_find(u64 a){ u32 lo=0, hi=anb; while(hi-lo>1){ u32 m=(lo+hi)/2; if(ab[m]<=a) lo=m; else hi=m; } return lo; }  /* last bound <= a */
++static void alias_build(void){
++  astale=0; aidx=0; if(!g_nruns) return;
++  if(acap_b<2*g_nruns){ acap_b=2*g_nruns; ab=realloc(ab,acap_b*sizeof *ab); af=realloc(af,(acap_b+1)*sizeof *af); }
++  if(acap_r<g_nruns){ acap_r=g_nruns; aseen=realloc(aseen,acap_r*sizeof *aseen); }
++  u32 n=0; for(u32 i=0;i<g_nruns;i++){ ab[n++]=g_runs[i].cpu; ab[n++]=g_runs[i].cpu+g_runs[i].size; }
++  qsort(ab,n,sizeof *ab,u64_cmp); u32 m=0; for(u32 i=0;i<n;i++) if(!m || ab[i]!=ab[m-1]) ab[m++]=ab[i]; anb=m;
++  for(u32 i=0;i<=anb;i++) af[i]=0;
++  u64 tot=0;
++  for(u32 r=0;r<g_nruns;r++){ if(!g_runs[r].size) continue; u32 a=ab_find(g_runs[r].cpu), b=ab_find(g_runs[r].cpu+g_runs[r].size);
++    for(u32 i=a;i<b;i++) af[i+1]++; tot+=b-a; }
++  if(tot>(4u<<20)) return;
++  for(u32 i=0;i<anb;i++) af[i+1]+=af[i];
++  if(acap_c<tot){ acap_c=(u32)tot+1024; ac=realloc(ac,acap_c*sizeof *ac); }
++  static u32* fill; static u32 fcap; if(fcap<anb){ fcap=anb; fill=realloc(fill,fcap*sizeof *fill); }
++  for(u32 i=0;i<anb;i++) fill[i]=af[i];
++  for(u32 r=0;r<g_nruns;r++){ if(!g_runs[r].size) continue; u32 a=ab_find(g_runs[r].cpu), b=ab_find(g_runs[r].cpu+g_runs[r].size);
++    for(u32 i=a;i<b;i++) ac[fill[i]++]=r; aseen[r]=0; }
++  aquery=0; aidx=1; }
+ void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx){
+   u64 e=cpu+size; if(!size) return;
+   pm_lock(&g_runs_lk);
++  if(astale) alias_build();
++  if(aidx){
++    if(anb && e>ab[0] && cpu<ab[anb-1]){
++      if(++aquery==0){ for(u32 r=0;r<g_nruns;r++) aseen[r]=0; aquery=1; }
++      for(u32 i= cpu<ab[0]? 0 : ab_find(cpu); i+1<anb && ab[i]<e; i++)
++        for(u32 k=af[i];k<af[i+1];k++){ u32 ri=ac[k]; if(aseen[ri]==aquery) continue; aseen[ri]=aquery; const GRun* r=&g_runs[ri];
++          u64 lo= r->cpu>cpu? r->cpu : cpu, hi= r->cpu+r->size<e? r->cpu+r->size : e;
++          if(lo<hi) fn(ctx,r->gva+(lo-r->cpu),hi-lo); } }
++  } else
+   for(u32 i=0;i<g_nruns;i++){ const GRun* r=&g_runs[i]; u64 lo= r->cpu>cpu? r->cpu : cpu, hi= r->cpu+r->size<e? r->cpu+r->size : e;
+     if(lo<hi) fn(ctx,r->gva+(lo-r->cpu),hi-lo); }
+   pm_unlock(&g_runs_lk); }
+diff --git a/runtime/plat.c b/runtime/plat.c
+index ee2b72d..bc6a92f 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -282,7 +282,7 @@ static void prof_write(void){
+ 
+ static unsigned __stdcall prof_thread(void* a){ (void)a;
+   u64 last=GetTickCount64(); DWORD me=GetCurrentThreadId();
+-  u64 start=last;
++  u64 start=last; const char* pf=getenv("SNX_PROF_FROM"); u64 prof_from= pf? (u64)atoi(pf)*1000u : 0;
+   for(;;){ Sleep(g_pboot? 2 : 1);
+     LONG n=g_npth; if(n>256) n=256;
+     extern void* volatile g_prof_only; if(g_prof_only) n=1;   /* pikmin4-recomp patch: profile=2 samples the GPU thread alone */
+@@ -292,6 +292,8 @@ static unsigned __stdcall prof_thread(void* a){ (void)a;
+           if(u && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)(uintptr_t)cx.Rip,&hm) && hm==u) ra=*(volatile u64*)(uintptr_t)cx.Rsp; }
+         ResumeThread(h); prof_note(cx.Rip);
+         if(ra){ u64 b=(u64)(uintptr_t)GetModuleHandleA(NULL); if(ra>b && ra<b+0x10000000ull){ u32 off=((u32)(ra-b)&~0x3Fu)|0x80000000u; u32 k=(off*2654435761u)>>20; for(int t=0;t<PEXE;t++){ u32 s2=(k+t)&(PEXE-1); if(!g_pexe[s2].n || g_pexe[s2].off==off){ g_pexe[s2].off=off; g_pexe[s2].n++; break; } } } } } else ResumeThread(h); }
++    if(prof_from && GetTickCount64()-start>=prof_from){ prof_from=0;   /* pikmin4-recomp patch: SNX_PROF_FROM=<s> counts from then on */
++      g_ptot=g_pguest=0; for(u32 i=0;i<g_npe;i++) g_pcnt[i]=0; for(int s=0;s<PEXE;s++) g_pexe[s].n=0; for(int i=0;i<g_npmod;i++) g_pmod[i].n=0; }
+     if(GetTickCount64()-last>=(g_pboot? 5000u : 10000u)){ last=GetTickCount64(); prof_write(); }
+     if(g_pboot && GetTickCount64()-start>=90000){ prof_write(); break; } }
+   return 0; }
+diff --git a/runtime/snxvk/src/nx/gpu/vk/device.c b/runtime/snxvk/src/nx/gpu/vk/device.c
+index a31ff97..dda74b8 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/device.c
++++ b/runtime/snxvk/src/nx/gpu/vk/device.c
+@@ -19,17 +19,24 @@ VkShaderStageFlags g_vk_subgroup_stages;
+ VkState g_vk;
+ /* reentrant on the thread that holds it: landing compute results writes guest memory, which can come back here */
+ static PMutex g_vklock;
+-static _Thread_local int t_vkdepth;
++/* pikmin4-recomp patch: the hold count is a plain variable only the holder touches (the holder is g_vk_owner), not
++   a _Thread_local: MinGW emulates those (__emutls_get_address, pthread_once and a spin lock on each access) and this
++   lock is taken for every guest memory check, ~15% of the renderer thread at 60 fps */
++static u32 g_vkdepth;
+ static u32 g_vk_owner; /* the thread holding it (plat_tid), 0 when none: a trap's fault on it can't be answered */
+ void vk_lock(void) {
+-    if (!t_vkdepth++) {
+-        if (!pm_trylock(&g_vklock)) { /* held: the GPU thread says so for the stall report */
+-            gpu_wait_note("vk_lock, which another thread holds", 0);
+-            pm_lock(&g_vklock);
+-            gpu_wait_note(NULL, 0);
+-        }
+-        __atomic_store_n(&g_vk_owner, plat_tid(), __ATOMIC_RELAXED);
+-    }
++    u32 me = plat_tid();
++    if (__atomic_load_n(&g_vk_owner, __ATOMIC_RELAXED) == me) {
++        g_vkdepth++;
++        return;
++    }
++    if (!pm_trylock(&g_vklock)) { /* held: the GPU thread says so for the stall report */
++        gpu_wait_note("vk_lock, which another thread holds", 0);
++        pm_lock(&g_vklock);
++        gpu_wait_note(NULL, 0);
++    }
++    __atomic_store_n(&g_vk_owner, me, __ATOMIC_RELAXED);
++    g_vkdepth = 1;
+ }
+ /* lets go of this thread's last hold, then signals the event slots its releases under it reached */
+ static void vk_let_go(void) {
+@@ -38,11 +45,17 @@ static void vk_let_go(void) {
+     vk_release_events();
+ }
+ void vk_unlock(void) {
+-    if (!--t_vkdepth) vk_let_go();
++    if (!--g_vkdepth) vk_let_go();
+ }
+ int vk_trylock(void) {
+-    if (!t_vkdepth && !pm_trylock(&g_vklock)) return 0;
+-    if (!t_vkdepth++) __atomic_store_n(&g_vk_owner, plat_tid(), __ATOMIC_RELAXED);
++    u32 me = plat_tid();
++    if (__atomic_load_n(&g_vk_owner, __ATOMIC_RELAXED) == me) {
++        g_vkdepth++;
++        return 1;
++    }
++    if (!pm_trylock(&g_vklock)) return 0;
++    __atomic_store_n(&g_vk_owner, me, __ATOMIC_RELAXED);
++    g_vkdepth = 1;
+     return 1;
+ }
+ u32 vk_lock_owner(void) { return __atomic_load_n(&g_vk_owner, __ATOMIC_RELAXED); }
+@@ -711,7 +724,7 @@ int vk_window_release(void) {
+     if (g_vk.surface) vkDestroySurfaceKHR(g_vk.instance, g_vk.surface, NULL);
+     g_vk.surface = VK_NULL_HANDLE;
+     /* every hold of this thread's at once: it won't return to the callers that took them */
+-    t_vkdepth = 0;
++    g_vkdepth = 0;
+     vk_let_go();
+     return 1;
+ }
