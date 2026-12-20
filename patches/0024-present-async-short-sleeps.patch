@@ -1,0 +1,156 @@
+Game/renderer hand-off at 60 fps. The maintainer's save, walking in the field at game_fps=60 (same script): ~38-50 -> ~40-54
+fps walking, and the calm stretch after it a flat 60 (was ~58). 30 fps mode holds 30 as before.
+- svc_vi.c: present_async=1 (new ini key, default on): QUEUE_BUFFER hands the frame to a present thread that waits on
+  its fences and shows it, as the console's compositor does, instead of waiting on the game's render thread (80% of
+  its time, walking). The buffer stays queued until shown; one frame waits at most.
+- plat.c: sleeps under 1 ms wait out the time yielding the core. Windows' timers wake ~0.5 ms late at best, and the
+  game polls with 0.1 ms sleeps (13,000 per 10 s walking), each taking 0.6 ms. The thread CPU line names host tids.
+- kernel.c: SNX_WAIT_STATS=1 logs every 10 s where game threads blocked (time in waiting SVCs by thread and caller,
+  SendSyncRequest by session name, sleeps with the time asked).
+What's left walking is the renderer thread (~75% busy, ~16 ms a frame of work spread over many small steps).
+
+diff --git a/runtime/kernel.c b/runtime/kernel.c
+index d707d49..aea5d86 100644
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -673,9 +673,33 @@ extern KShmem* kshmem_new(u64 size, const char* name);
+ 
+ static void swr_svc_(CPU* c, u32 imm);
+ 
++/* pikmin4-recomp patch: SNX_WAIT_STATS=1 logs every 10 s where game threads blocked: time in waiting SVCs by thread,
++   SVC and caller (for SendSyncRequest, the session's name) */
++u32 plat_tid(void);
++typedef struct { KThread* t; u64 lr; const char* what; u32 imm, n, tid; u64 ns, req; } WStat;
++static WStat g_wst[1024]; static PMutex g_wst_lock; static u64 g_wst_last;
++static void wstat_note(KThread* t, u32 imm, u64 lr, const char* what, u64 ns, u64 req){
++  u32 h=(u32)((((u64)(uintptr_t)t)^lr^((u64)imm<<56))*0x9E3779B97F4A7C15ull>>54)&1023;
++  pm_lock(&g_wst_lock);
++  for(int k=0;k<64;k++){ WStat* w=&g_wst[(h+k)&1023];
++    if(!w->n || (w->t==t && w->lr==lr && w->imm==imm)){ if(!w->n){ w->t=t; w->lr=lr; w->imm=imm; w->what=what; w->tid=plat_tid(); } w->n++; w->ns+=ns; w->req+=req; break; } }
++  u64 now=plat_ns();
++  if(!g_wst_last) g_wst_last=now;
++  if(now-g_wst_last>=10000000000ull){ g_wst_last=now;
++    for(int r=0;r<48;r++){ int best=-1; for(int i=0;i<1024;i++) if(g_wst[i].n && (best<0 || g_wst[i].ns>g_wst[best].ns)) best=i;
++      if(best<0 || g_wst[best].ns<50000000ull) break; WStat* w=&g_wst[best];
++      LOG("waits: tid %5u svc %02x %-22s lr=%llx %6u calls %6llu ms (asked %llu ms)\n", w->tid, w->imm, w->what? w->what : "",
++          (unsigned long long)w->lr, w->n, (unsigned long long)(w->ns/1000000), (unsigned long long)(w->req/1000000)); w->n=0; }
++    memset(g_wst,0,sizeof g_wst); }
++  pm_unlock(&g_wst_lock); }
+ void swr_svc(CPU* c, u32 imm){
+   u64 a0=c->x[0],a1=c->x[1],a2=c->x[2];
+   u64 a3=c->x[3];
++  static int wst=-1; if(wst<0){ const char* e=getenv("SNX_WAIT_STATS"); wst= e && *e=='1'; }
++  if(wst && (imm==0x18 || imm==0x1A || imm==0x1C || imm==0x34 || imm==0x21 || imm==0x0B)){
++    const char* what=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) what=o->name; }
++    u64 rq= imm==0x0B && (i64)a0>0 ? a0 : 0; u64 t0=plat_ns(); swr_svc_(c,imm); wstat_note(kthread_cur(),imm,c->x[30],what,plat_ns()-t0,rq);
++  } else
+   swr_svc_(c,imm);
+   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
+       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
+diff --git a/runtime/main.c b/runtime/main.c
+index 69ba785..3f88fe0 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -237,6 +237,7 @@ static void ini_apply(const char* k, const char* v){
+     else if(!strcmp(k,"frame_stats")) g_opt_frame_stats=atoi(v);   /* pikmin4-recomp patch */
+     else if(!strcmp(k,"gpu_texture_lag")) g_opt_tex_lag= !strcmp(v,"auto")? -1 : atoi(v);   /* pikmin4-recomp patch: ini_gpu_modes */
+     else if(!strcmp(k,"async_shaders")) g_opt_async_shaders=atoi(v);   /* pikmin4-recomp patch */
++    else if(!strcmp(k,"present_async")){ extern int g_opt_present_async; g_opt_present_async=atoi(v); }   /* pikmin4-recomp patch (svc_vi.c) */
+     else if(!strcmp(k,"gpu_resident")) g_opt_gpu_res= !strcmp(v,"auto")? -1 : atoi(v);   /* pikmin4-recomp patch: ini_gpu_modes */
+     else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+     else if(!strcmp(k,"shader_thread")){ extern int g_opt_shader_thread; g_opt_shader_thread=atoi(v); }
+@@ -297,6 +298,7 @@ static const IniOpt INI_PERF[]={
+   {"gpu_resident","auto","auto = on with game_fps=60, off at 30. Restart to apply. 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
+   {"gpu_texture_lag","auto","auto = on with game_fps=60, off at 30. 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster at 60 fps; effects driven that way lag a frame"},
+   {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
++  {"present_async","1","1 = the game hands a finished frame over and goes on while it is shown (as on the console); 0 = it waits\n;   until the renderer has finished that frame (slower: the game and the renderer take turns)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
+   {"null_trap","0","1 = a write through a NULL pointer stops the game with a precise log (diagnostics; 0 = normal)"},
+   {"memory_gb","0","Memory the game sees: 0 = automatic (3.2 GB like the console, more for games that need it,\n;   e.g. Tears of the Kingdom), 4 = console (3.2 GB), 6 or 8 = extended (like yuzu's extended memory layout)"},
+diff --git a/runtime/plat.c b/runtime/plat.c
+index 8eb8fe7..61e642d 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -84,6 +84,9 @@ static LONG g_hires;
+ void plat_sleep_ns(i64 ns){
+   if(!g_hires){ typedef UINT (WINAPI*TBP)(UINT); HMODULE w=LoadLibraryA("winmm.dll"); if(w){ TBP f=(TBP)GetProcAddress(w,"timeBeginPeriod"); if(f) f(1);} g_hires=1; }
+   if(ns<=0){ SwitchToThread(); return; }
++  /* pikmin4-recomp patch: under 1 ms, wait out the time yielding the core: Windows' timers wake ~0.5 ms late at best,
++     and Pikmin 4 polls with 0.1 ms sleeps (13,000 per 10 s walking at 60 fps), each taking 0.6 ms that way */
++  if(ns<1000000){ u64 end=plat_ns()+(u64)ns; while(plat_ns()<end){ if(!SwitchToThread()) YieldProcessor(); } return; }
+   /* use the high-res waitable timer when the OS has it */
+   static __thread HANDLE tmr; if(!tmr){ tmr=CreateWaitableTimerExW(NULL,NULL,0x00000002/*HIGH_RESOLUTION*/,TIMER_ALL_ACCESS); if(!tmr) tmr=CreateWaitableTimerW(NULL,TRUE,NULL); }
+   if(tmr){ LARGE_INTEGER due; due.QuadPart=-(ns/100); if(!due.QuadPart) due.QuadPart=-1; SetWaitableTimer(tmr,&due,0,NULL,NULL,FALSE); WaitForSingleObject(tmr,INFINITE); }
+@@ -264,7 +267,7 @@ static void prof_write(void){
+     char tl[2048]; int tn=0; LONG n=g_npth; if(n>256) n=256;
+     for(LONG i=0;i<n;i++){ if(!g_pth[i] || !GetThreadTimes(g_pth[i],&c0,&e0,&k0,&u0)) continue;
+       u64 t=(((u64)k0.dwHighDateTime<<32)|k0.dwLowDateTime)+(((u64)u0.dwHighDateTime<<32)|u0.dwLowDateTime);
+-      u64 d=t-prev[i]; prev[i]=t; if(d/100ull>=dt && tn<(int)sizeof tl-24) tn+=snprintf(tl+tn,sizeof tl-tn," %ld:%llu%%",(long)i,(unsigned long long)(d/(dt*100ull))); }
++      u64 d=t-prev[i]; prev[i]=t; if(d/100ull>=dt && tn<(int)sizeof tl-24) tn+=snprintf(tl+tn,sizeof tl-tn," %ld(tid %lu):%llu%%",(long)i,(unsigned long)GetThreadId(g_pth[i]),(unsigned long long)(d/(dt*100ull))); }
+     tl[tn]=0; fprintf(f,"threads (%% of one core since the last write):%s\n",tl); LOG("profile: threads%s\n",tl); }
+   /* idle threads sit in ntdll/kernelbase/win32u, so percentages are of non-idle samples */
+   u64 idle=0; for(int i=0;i<g_npmod;i++){ const char* n=g_pmod[i].name; if(!_stricmp(n,"ntdll.dll")||!_stricmp(n,"kernelbase.dll")||!_stricmp(n,"win32u.dll")||!_stricmp(n,"kernel32.dll")) idle+=g_pmod[i].n; }
+diff --git a/runtime/svc_vi.c b/runtime/svc_vi.c
+index 1127510..03e17c0 100644
+--- a/runtime/svc_vi.c
++++ b/runtime/svc_vi.c
+@@ -42,6 +42,25 @@ static void present_slot(int i){
+   g_present_count++;
+ }
+ 
++/* pikmin4-recomp patch: present_async=1 (the default), QUEUE_BUFFER hands the frame to a present thread and returns, as
++   on the console, where the compositor waits on its fences. Waiting for them on the game's thread stopped it until
++   the renderer had finished the frame, so the game and the renderer took turns instead of overlapping: walking in
++   Pikmin 4's field at 60 fps, the game's render thread spent 80% of its time in that wait. The buffer stays queued
++   until it has been shown (DEQUEUE_BUFFER waits for a free one as before), and one frame waits at most */
++int g_opt_present_async=1;
++static PMutex g_pq_lock; static PCond g_pq_cv; static int g_pq_slot=-1, g_pq_started; static u32 g_pq_nf, g_pq_id[4], g_pq_val[4];
++static void present_finish(int slot){
++  if(slot>=0 && slot<64) present_slot(slot);
++  pm_lock(&g_vilock); if(slot>=0 && slot<64) slots[slot].queued=0; pc_broadcast(&g_free_cv); pm_unlock(&g_vilock);
++  kevent_signal(g_bufavail_ev); }
++static void present_worker(void* a){ (void)a;
++  for(;;){
++    pm_lock(&g_pq_lock); while(g_pq_slot<0) pc_wait(&g_pq_cv,&g_pq_lock,-1);
++    int slot=g_pq_slot; u32 nf=g_pq_nf, id[4], val[4]; memcpy(id,g_pq_id,sizeof id); memcpy(val,g_pq_val,sizeof val); pm_unlock(&g_pq_lock);
++    for(u32 i=0;i<nf;i++) if(id[i]!=0xFFFFFFFFu) syncpt_wait(id[i],val[i],100000000);
++    present_finish(slot);
++    pm_lock(&g_pq_lock); g_pq_slot=-1; pc_broadcast(&g_pq_cv); pm_unlock(&g_pq_lock); } }
++
+ static int binder_transact(u32 id, u32 code, PR* in, PW* out){
+   (void)id;
+   switch(code){
+@@ -81,13 +100,19 @@ static int binder_transact(u32 id, u32 code, PR* in, PW* out){
+       i32 slot=(i32)pr_u32(in);
+       /* wait on the frame's fence if the GPU isn't done with it yet */
+       u32 len=pr_u32(in); pr_u32(in); u8* qi=in->d+in->pos;
+-      if(len>=0x54){ u32 nf; memcpy(&nf,qi+0x30,4); if(nf>4) nf=4;
+-        for(u32 i=0;i<nf;i++){ u32 id,val; memcpy(&id,qi+0x34+i*8,4); memcpy(&val,qi+0x38+i*8,4); if(id!=0xFFFFFFFFu) syncpt_wait(id,val,100000000); } }
++      u32 nf=0, fid[4], fval[4];
++      if(len>=0x54){ memcpy(&nf,qi+0x30,4); if(nf>4) nf=4;
++        for(u32 i=0;i<nf;i++){ memcpy(&fid[i],qi+0x34+i*8,4); memcpy(&fval[i],qi+0x38+i*8,4); } }
++      if(!g_opt_present_async) for(u32 i=0;i<nf;i++) if(fid[i]!=0xFFFFFFFFu) syncpt_wait(fid[i],fval[i],100000000);
+       if(len>=0x28){ extern volatile i32 g_vi_crop[4]; extern volatile u32 g_vi_transform; i32 cr[4]; memcpy(cr,qi+0x0C,16); for(int i=0;i<4;i++) g_vi_crop[i]=cr[i]; memcpy((void*)&g_vi_transform,qi+0x20,4);
+         { static u32 lt=0xFFFFFFFFu; static i32 lc[4]; if(lt!=g_vi_transform || memcmp(lc,cr,16)){ lt=g_vi_transform; memcpy(lc,cr,16); LOG("vi: crop (%d,%d)-(%d,%d) transform %x\n",cr[0],cr[1],cr[2],cr[3],lt); } } }
+-      if(slot>=0 && slot<64) present_slot(slot);
+-      pm_lock(&g_vilock); if(slot>=0 && slot<64) slots[slot].queued=0; pc_broadcast(&g_free_cv); pm_unlock(&g_vilock);
+-      kevent_signal(g_bufavail_ev);
++      if(g_opt_present_async){
++        pm_lock(&g_pq_lock);
++        if(!g_pq_started){ g_pq_started=1; plat_thread(present_worker,NULL,1<<20); }
++        while(g_pq_slot>=0) pc_wait(&g_pq_cv,&g_pq_lock,-1);   /* the last one is still being shown */
++        g_pq_nf=nf; memcpy(g_pq_id,fid,sizeof fid); memcpy(g_pq_val,fval,sizeof fval); g_pq_slot=slot<0? 64 : slot;
++        pc_broadcast(&g_pq_cv); pm_unlock(&g_pq_lock);
++      } else present_finish(slot);
+       u32 qo[4]={(u32)g_width,(u32)g_height,0,0}; pw_bytes(out,qo,16); pw_u32(out,0); return 0; }
+     case 8: { i32 slot=(i32)pr_u32(in); pm_lock(&g_vilock); if(slot>=0&&slot<64) slots[slot].queued=0; pc_broadcast(&g_free_cv); pm_unlock(&g_vilock); pw_u32(out,0); return 0; }
+     case 9: { u32 what=pr_u32(in); u32 v= what==0? (u32)g_width : what==1? (u32)g_height : what==2? 1 : what==3? 1 : 0; pw_u32(out,v); pw_u32(out,0); return 0; }
+@@ -168,7 +193,7 @@ static SvcObj* new_vi(void){ return svcobj_new("vi",vi_root,0); }
+ void vi_vsync_tick(void){ kevent_signal(g_vsync_ev); }
+ 
+ void svc_vi_init(void){
+-  pm_init(&g_vilock); pc_init(&g_free_cv);
++  pm_init(&g_vilock); pc_init(&g_free_cv); pm_init(&g_pq_lock); pc_init(&g_pq_cv);
+   g_vsync_ev=kevent_new("vsync",0); g_bufavail_ev=kevent_new("buffer",0); kevent_signal(g_bufavail_ev);
+   kobj_ref(&g_vsync_ev->o); kobj_ref(&g_bufavail_ev->o);   /* kept by the runtime, see svc_core_init */
+   if(g_opt_docked){ g_width=1920; g_height=1080; }
