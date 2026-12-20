@@ -1,0 +1,321 @@
+Walking around at 60 fps. The maintainer's save, walking in the field at game_fps=60 (scripted, 1600x900): the stretch that
+ran at ~20-30 fps now runs at ~40-43; the dialogue scene stays at ~58. The renderer's work grows with draws (~800 a
+frame walking, ~330 in the dialogue), and most of it was copying: ~64 MB a frame of whole vertex buffers (~2 MB
+each, written by the CPU between draws) for draws that read a slice of each.
+- render.c/buffer.c/vk.h: vk_buf_get_part. A draw's vertex range (its vertices, or the smallest and largest index of
+  16/32-bit indices in guest memory) bounds what is copied of a per-vertex stream of 256 KB or more that write
+  tracking says was written; the copy sits at its place in this frame's staging, so binding offsets stay. Unwritten
+  streams, and every 16th call, go the usual cached way. Big copies: ~20,000 -> ~1,800 per 600 presents.
+- buffer.c: with write tracking, buf_get skips the content hash when tracking answers it (unwritten = same; written
+  while it changed last time = changed, hashed every 8th time). SNX_BUF_STATS=1 turns on the copy statistics
+  (vk_buffer_stats isn't reachable from our ini), now with staged copies by size.
+- main.c: the interpreter's hint list is a hash set too (rt_note_hint walked ~27,000 entries for each entry into the
+  interpreter that wasn't among the last 64).
+- plat.c: the profile (and the log) lists each game thread's CPU time; SNX_PROF_THREAD=<n> samples thread n alone.
+Write tracking comes with gpu_resident (auto: on at 60), so 30 fps mode runs as before.
+
+diff --git a/runtime/main.c b/runtime/main.c
+index 1667a5e..69ba785 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -29,10 +29,20 @@ static char g_hints_path[1200];
+ /* ============================================================ exports for the generated code */
+ static PMutex g_hint_lock; static u64* g_hints; static int g_nhints, g_caphints, g_hints_dirty;
+ 
++/* pikmin4-recomp patch: the hints as a hash set too. rt_note_hint runs on every entry into the interpreter, and
++   walked all ~27,000 hints under the lock for each one that wasn't among the last 64: in a new area (dozens of
++   functions not recompiled yet, called every frame) that was a large part of a frame at 60 fps */
++static u64* g_hset; static u32 g_hset_cap, g_hset_n;
++static int hset_add(u64 pc){   /* 1 if pc wasn't there. under g_hint_lock */
++  if(2*(g_hset_n+1)>g_hset_cap){ u32 nc= g_hset_cap? g_hset_cap*2 : 65536; u64* t=calloc(nc,8); if(!t) return 1;
++    for(u32 i=0;i<g_hset_cap;i++) if(g_hset[i]){ u32 h=(u32)((g_hset[i]*0x9E3779B97F4A7C15ull)>>32)&(nc-1); while(t[h]) h=(h+1)&(nc-1); t[h]=g_hset[i]; }
++    free(g_hset); g_hset=t; g_hset_cap=nc; }
++  u32 h=(u32)((pc*0x9E3779B97F4A7C15ull)>>32)&(g_hset_cap-1);
++  while(g_hset[h]){ if(g_hset[h]==pc) return 0; h=(h+1)&(g_hset_cap-1); }
++  g_hset[h]=pc; g_hset_n++; return 1; }
+ static void rt_note_hint(u64 pc){
+   pm_lock(&g_hint_lock);
+-  for(int i=g_nhints-1;i>=0 && i>=g_nhints-64;i--) if(g_hints[i]==pc){ pm_unlock(&g_hint_lock); return; }
+-  int found=0; for(int i=0;i<g_nhints;i++) if(g_hints[i]==pc){ found=1; break; }
++  int found=!hset_add(pc);
+   if(!found){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints); } g_hints[g_nhints++]=pc; g_hints_dirty=1;
+     LOGV("interpreter: entering %llx (not recompiled)\n",(unsigned long long)pc); }
+   pm_unlock(&g_hint_lock); }
+@@ -41,7 +51,7 @@ void save_hints(void){
+   if(!g_hints_dirty) return; FILE* f=fopen(g_hints_path,"w"); if(!f) return;
+   pm_lock(&g_hint_lock); for(int i=0;i<g_nhints;i++) fprintf(f,"%llx\n",(unsigned long long)g_hints[i]); g_hints_dirty=0; pm_unlock(&g_hint_lock); fclose(f); }
+ 
+-static void load_hints(void){ FILE* f=fopen(g_hints_path,"r"); if(!f) return; char ln[64]; while(fgets(ln,sizeof ln,f)){ u64 v=strtoull(ln,NULL,16); if(v){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints);} g_hints[g_nhints++]=v; } } fclose(f); }
++static void load_hints(void){ FILE* f=fopen(g_hints_path,"r"); if(!f) return; char ln[64]; while(fgets(ln,sizeof ln,f)){ u64 v=strtoull(ln,NULL,16); if(v && hset_add(v)){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints);} g_hints[g_nhints++]=v; } } fclose(f); }
+ 
+ void kernel_dump_regs(CPU* c);
+ 
+diff --git a/runtime/plat.c b/runtime/plat.c
+index bc6a92f..8eb8fe7 100644
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -259,6 +259,13 @@ static const char* g_pfile="profile.txt"; static int g_pboot;
+ 
+ static void prof_write(void){
+   FILE* f=fopen(g_pfile,"w"); if(!f) return;
++  { /* pikmin4-recomp patch: CPU time of each game thread since the last write (SNX_PROF_THREAD=<n> samples thread n alone) */
++    static u64 prev[256], prevt; FILETIME c0,e0,k0,u0; u64 now=GetTickCount64(), dt= now>prevt? now-prevt : 1; prevt=now;
++    char tl[2048]; int tn=0; LONG n=g_npth; if(n>256) n=256;
++    for(LONG i=0;i<n;i++){ if(!g_pth[i] || !GetThreadTimes(g_pth[i],&c0,&e0,&k0,&u0)) continue;
++      u64 t=(((u64)k0.dwHighDateTime<<32)|k0.dwLowDateTime)+(((u64)u0.dwHighDateTime<<32)|u0.dwLowDateTime);
++      u64 d=t-prev[i]; prev[i]=t; if(d/100ull>=dt && tn<(int)sizeof tl-24) tn+=snprintf(tl+tn,sizeof tl-tn," %ld:%llu%%",(long)i,(unsigned long long)(d/(dt*100ull))); }
++    tl[tn]=0; fprintf(f,"threads (%% of one core since the last write):%s\n",tl); LOG("profile: threads%s\n",tl); }
+   /* idle threads sit in ntdll/kernelbase/win32u, so percentages are of non-idle samples */
+   u64 idle=0; for(int i=0;i<g_npmod;i++){ const char* n=g_pmod[i].name; if(!_stricmp(n,"ntdll.dll")||!_stricmp(n,"kernelbase.dll")||!_stricmp(n,"win32u.dll")||!_stricmp(n,"kernel32.dll")) idle+=g_pmod[i].n; }
+   u64 act= g_ptot>idle? g_ptot-idle : 1;
+@@ -285,7 +292,9 @@ static unsigned __stdcall prof_thread(void* a){ (void)a;
+   u64 start=last; const char* pf=getenv("SNX_PROF_FROM"); u64 prof_from= pf? (u64)atoi(pf)*1000u : 0;
+   for(;;){ Sleep(g_pboot? 2 : 1);
+     LONG n=g_npth; if(n>256) n=256;
+-    extern void* volatile g_prof_only; if(g_prof_only) n=1;   /* pikmin4-recomp patch: profile=2 samples the GPU thread alone */
++    extern void* volatile g_prof_only; if(g_prof_only) n=1;
++    { static int pt=-2; if(pt==-2){ const char* e=getenv("SNX_PROF_THREAD"); pt= e? atoi(e) : -1; }   /* pikmin4-recomp patch */
++      if(pt>=0 && pt<n && g_pth[pt]){ g_prof_only=g_pth[pt]; n=1; } }   /* pikmin4-recomp patch: profile=2 samples the GPU thread alone */
+     for(LONG i=0;i<n;i++){ HANDLE h= g_prof_only? (HANDLE)g_prof_only : g_pth[i]; if(!h || GetThreadId(h)==me) continue;
+       if(SuspendThread(h)==(DWORD)-1) continue; CONTEXT cx; memset(&cx,0,sizeof cx); cx.ContextFlags=CONTEXT_CONTROL;
+       if(GetThreadContext(h,&cx)){ u64 ra=0; if(g_prof_only){   /* profile=2: a sample in the C library counts for its caller too (+8xxxxxxx in profile.txt) */ HMODULE u=GetModuleHandleA("ucrtbase.dll"), hm=NULL;
+diff --git a/runtime/snxvk/src/nx/gpu/vk/buffer.c b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+index 8cb3e44..e567b64 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -20,6 +20,8 @@
+ typedef struct {
+     u64 start, len, hash, shash;
+     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
++    u32 nohash; /* pikmin4-recomp patch: checks in a row that skipped the hash (buf_get) */
++    u32 parts;  /* pikmin4-recomp patch: vk_buf_get_part calls */
+     u64 gw;    /* GPU-side write generation at the last check */
+     u64 cs_adds, gfx_adds; /* vk_compute_adds and vk_buf_adds when pending results were last checked for */
+     u64 frame; /* the staging frame buf/off point into, when not own */
+@@ -152,12 +154,17 @@ static void own_unlink(u32 i) {
+         g_own.tail = e->own_prev;
+ }
+ /* Optional copy telemetry. Counters are updated under vk_lock. */
++static u64 g_stg_n[3], g_stg_b[3], g_stg_w[3], g_stg_u[3]; /* pikmin4-recomp patch */
+ static u64 g_copy_stage, g_copy_owned, g_copy_uncached, g_copy_zero, g_copy_calls, g_copy_peak, g_read_bound;
+ static u64 g_wb_outputs, g_wb_bytes, g_wb_waits, g_wb_wait_ns, g_wb_reuses;
+ static u64 g_alias_draws, g_alias_pages;
+ enum { WB_DRAW, WB_READ, WB_WRITE, WB_SIGNAL, WB_SYNCWAIT, WB_MAP, WB_REASON_N };
+ static u64 g_wb_reason[WB_REASON_N], g_wb_reason_ns[WB_REASON_N], g_wb_draw_miss[4];
+-static int copy_stats_on(void) { return g_settings.buffer_copy_stats; }
++static int copy_stats_on(void) { /* pikmin4-recomp patch: or SNX_BUF_STATS=1 (our ini doesn't reach this setting) */
++    static int env = -1;
++    if (env < 0) { const char* e = getenv("SNX_BUF_STATS"); env = e && *e == '1'; }
++    return g_settings.buffer_copy_stats || env;
++}
+ static void copy_note(u64 gva, u64 len) {
+     if (!copy_stats_on()) return;
+     g_copy_uncached += len;
+@@ -1798,7 +1805,23 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict) {
+     u32 wnow = vk_ww_now();
+     const u8* src = guest_bytes(gva, len);
+     if (!src) return 0;
+-    u64 h = vk_hash(src, len);
++    /* pikmin4-recomp patch: with write tracking, skip hashing what it already answers. Unwritten since the last check
++       (and no GPU write) = the same contents; written while it changed at its last check too = taken as changed (the
++       copy below is right either way; the hash only decides when it is stable enough to keep on the GPU), hashed
++       every 8th time so data that stops changing still gets there. Walking in the field, these hashes and the copy
++       were a third of the renderer thread */
++    u64 h;
++    int hw = e ? vk_written_since(entry_host(e, gva, len), len, e->wseen) : -1;
++    if (hw == 0 && !gpu_mem_dirty_since(e->gw, gva, len)) {
++        h = e->hash;
++        e->nohash = 0;
++    } else if (hw == 1 && e->stable == 0 && e->nohash < 7) {
++        e->nohash++;
++        h = e->hash ^ 2; /* changed; e->hash keeps the last real one */
++    } else {
++        h = vk_hash(src, len);
++        if (e) e->nohash = 0;
++    }
+     if (!e) {
+         if (!(i = vb_new(gva, (u32)len))) return 0;
+         e = &g_vb[i];
+@@ -1809,7 +1832,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict) {
+     if (e->hash == h && e->stable < 100000)
+         e->stable++;
+     else if (e->hash != h) {
+-        e->hash = h;
++        if (!e->nohash) e->hash = h;
+         e->stable = 0;
+         drop_own(i);
+     }
+@@ -1827,7 +1850,10 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict) {
+         u8* p = vk_stage(len, vk_stage_align(), &e->buf, &e->off);
+         if (!p) return 0;
+         memcpy(p, src, len);
+-        if (copy_stats_on()) g_copy_stage += len;
++        if (copy_stats_on()) { /* pikmin4-recomp patch: staged copies by size (and how many were written since the last check) */
++            int k = len <= 4096 ? 0 : len <= 65536 ? 1 : 2;
++            g_copy_stage += len; g_stg_n[k]++; g_stg_b[k] += len; if (hw == 1) g_stg_w[k]++; if (hw == 0) g_stg_u[k]++;
++        }
+         e->frame = vk_submit_number();
+     }
+     use(i, buf, off);
+@@ -1835,6 +1861,38 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict) {
+ }
+ 
+ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) { return buf_get(gva, len, buf, off, 0); }
++/* pikmin4-recomp patch: a big buffer of which a draw reads only bytes lo..hi (its vertices), the CPU writing it between
++   draws: this frame's staging gets just those bytes, at their place in a copy of the whole (the binding's offsets
++   stay), instead of all of it each draw. Pikmin 4's field streams vertex buffers of ~2 MB that dozens of draws a frame
++   read a slice of: 64 MB of copies a frame, walking around. Unwritten ones, and every 16th call, go the usual way
++   (cached, kept on the GPU once stable) */
++int vk_buf_get_part(u64 gva, u64 len, u64 lo, u64 hi, VkBuffer* buf, u64* off) {
++    if (len < (256u << 10) || len > 0xFFFFFFFFull || hi > len || lo >= hi || hi - lo > len / 2) return buf_get(gva, len, buf, off, 0);
++    Vb* e = NULL;
++    if (g_vbi) {
++        u32 i = g_vbi[vb_slot(gva, (u32)len)].idx;
++        if (i) e = &g_vb[i];
++    }
++    if (!e || !(++e->parts & 15)) return buf_get(gva, len, buf, off, 0);
++    const u8* host = entry_host(e, gva, len);
++    if (!host || vk_written_since(host, len, e->wseen) != 1) return buf_get(gva, len, buf, off, 0);
++    VkBuffer tb;
++    u64 to;
++    if (e->cs_adds != vk_compute_adds() || e->gfx_adds != vk_buf_adds()) { /* pending results over it: as buf_get */
++        if (gfx_gpu_src(gva, len, &tb, &to, 0) || vk_compute_gpu_src(gva, len, &tb, &to))
++            return buf_get(gva, len, buf, off, 0);
++        if (g_cs_any) vk_compute_mem_need(gva, len);
++        e->cs_adds = vk_compute_adds();
++        e->gfx_adds = vk_buf_adds();
++    }
++    const u8* src = guest_bytes(gva + lo, hi - lo);
++    if (!src) return buf_get(gva, len, buf, off, 0);
++    u8* p = vk_stage(hi, vk_stage_align(), buf, off);
++    if (!p) return 0;
++    memcpy(p + lo, src, hi - lo);
++    if (copy_stats_on()) g_copy_stage += hi - lo;
++    return 1;
++}
+ /* A draw looks its buffers up one after another, and each lookup waited on two cache misses in a row, its index slot
+    and then the entry the slot names: 88% of buf_get's own time in one game. A caller that knows its ranges first
+    fetches every slot (step 0), then every entry they name (step 1), so the misses overlap */
+@@ -1891,6 +1949,11 @@ void vk_buf_frame(void) {
+             (unsigned long long)g_alias_draws, (unsigned long long)g_alias_pages, g_vblive,
+             (unsigned long long)g_vb_lookups, (unsigned long long)g_vb_probes);
+         g_vb_lookups = g_vb_probes = 0;
++        LOG("vulkan: staged copies <=4K %llu (%llu MB, %llu written, %llu unwritten) <=64K %llu (%llu MB, %llu w, %llu u) bigger %llu (%llu MB, %llu w, %llu u)\n",
++            (unsigned long long)g_stg_n[0], (unsigned long long)(g_stg_b[0] >> 20), (unsigned long long)g_stg_w[0], (unsigned long long)g_stg_u[0],
++            (unsigned long long)g_stg_n[1], (unsigned long long)(g_stg_b[1] >> 20), (unsigned long long)g_stg_w[1], (unsigned long long)g_stg_u[1],
++            (unsigned long long)g_stg_n[2], (unsigned long long)(g_stg_b[2] >> 20), (unsigned long long)g_stg_w[2], (unsigned long long)g_stg_u[2]);
++        memset(g_stg_n, 0, sizeof g_stg_n); memset(g_stg_b, 0, sizeof g_stg_b); memset(g_stg_w, 0, sizeof g_stg_w); memset(g_stg_u, 0, sizeof g_stg_u);
+         g_copy_uncached = g_copy_stage = g_copy_owned = g_copy_zero = g_copy_calls = g_copy_peak = g_read_bound = 0;
+         g_wb_outputs = g_wb_bytes = g_wb_waits = g_wb_wait_ns = g_wb_reuses = 0;
+         g_alias_draws = g_alias_pages = 0;
+diff --git a/runtime/snxvk/src/nx/gpu/vk/render.c b/runtime/snxvk/src/nx/gpu/vk/render.c
+index 6dcba65..a584aa8 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -2272,6 +2272,53 @@ static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs,
+     return 1;
+ }
+ 
++/* pikmin4-recomp patch: the lowest and highest vertex a draw reads: its range, or for 16/32-bit indices in guest memory
++   (up to 1M of them) the smallest and largest index, the restart index left out, plus the base vertex */
++static int draw_vertex_range(const u32* r, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u64* vmin,
++                             u64* vmax) {
++    if (!count) return 0;
++    /* the restart index restarts strips and fans only (as the draw below sets it up); in lists it is a vertex */
++    int rs = r[0x591] && topology != 0 && topology != 1 && topology != 4 && topology != 10 && topology != 12 &&
++             topology != 14;
++    if (!indexed) {
++        *vmin = first;
++        *vmax = (u64)first + count - 1;
++        return 1;
++    }
++    if (indexed != 1 || count > (1u << 20)) return 0;
++    u32 ifmt = r[0x5F6], isz = ifmt == 1 ? 2 : 4;
++    if (ifmt != 1 && ifmt != 2) return 0;
++    u64 ia = ((u64)r[0x5F2] << 32) | r[0x5F3], iend = ((u64)r[0x5F4] << 32) | r[0x5F5];
++    if (iend < ia || (u64)first + count > (iend - ia + 1) / isz) return 0;
++    const u8* p = gmem_ptr(ia + (u64)first * isz, (u64)count * isz);
++    if (!p) return 0;
++    u32 skip = r[0x592], lo = 0xFFFFFFFFu, hi = 0;
++    int any = 0;
++    if (isz == 2) {
++        skip &= 0xFFFF;
++        for (u32 j = 0; j < count; j++) {
++            u32 v = snx_ld_le16(p + (u64)j * 2);
++            if (rs && v == skip) continue;
++            if (v < lo) lo = v;
++            if (v > hi) hi = v;
++            any = 1;
++        }
++    } else {
++        for (u32 j = 0; j < count; j++) {
++            u32 v = snx_ld_le32(p + (u64)j * 4);
++            if (rs && v == skip) continue;
++            if (v < lo) lo = v;
++            if (v > hi) hi = v;
++            any = 1;
++        }
++    }
++    if (!any) return 0;
++    i64 a = (i64)lo + (i32)base_vertex, b = (i64)hi + (i32)base_vertex;
++    if (a < 0 || b < a) return 0;
++    *vmin = (u64)a;
++    *vmax = (u64)b;
++    return 1;
++}
+ void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
+                     u32 instances) {
+     vk_fmap_draw();
+@@ -2446,10 +2493,14 @@ retry:
+     VkBuffer vbuf[33];
+     VkDeviceSize voff[33];
+     struct {
+-        u64 gva, len;
++        u64 gva, len, lo, hi;
+         u32 b, base;
+     } vq[33];
+     u32 nvq = 0;
++    /* pikmin4-recomp patch: the vertices the draw reads (vr: 0 not looked for yet, 1 known, -1 unknown), for copying
++       only those of a big stream (vk_buf_get_part) */
++    int vr = 0;
++    u64 vmin = 0, vmax = 0;
+     for (u32 v = 0; v < k->nbind; v++) {
+         if (pl->key[v] == ~0u) {
+             /* the constants: staging that fails skips the draw (it once drew without the attributes) */
+@@ -2467,12 +2518,23 @@ retry:
+         vq[nvq].len = len + pl->pad[v];
+         vq[nvq].b = v;
+         vq[nvq].base = pl->key[v] >> 5;
++        vq[nvq].lo = 0;
++        vq[nvq].hi = 0;
++        if (len >= (256u << 10) && !k->bind[v].divisor && pl->stride[v]) {
++            if (!vr) vr = draw_vertex_range(r, indexed, topology, first, count, base_vertex, &vmin, &vmax) ? 1 : -1;
++            u64 st = pl->stride[v], lo = vmin * st, hi = (vmax + 2) * st + (pl->key[v] >> 5) + pl->pad[v];
++            if (vr > 0 && lo < len) {
++                vq[nvq].lo = lo;
++                vq[nvq].hi = hi < vq[nvq].len ? hi : vq[nvq].len;
++            }
++        }
+         nvq++;
+     }
+     for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
+     for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
+     for (u32 q = 0; q < nvq; q++) {
+-        if (!vk_buf_get(vq[q].gva, vq[q].len, &vbuf[vq[q].b], &voff[vq[q].b])) {
++        if (!(vq[q].hi ? vk_buf_get_part(vq[q].gva, vq[q].len, vq[q].lo, vq[q].hi, &vbuf[vq[q].b], &voff[vq[q].b])
++                       : vk_buf_get(vq[q].gva, vq[q].len, &vbuf[vq[q].b], &voff[vq[q].b]))) {
+             g_vk_skipped++;
+             return;
+         }
+diff --git a/runtime/snxvk/src/nx/gpu/vk/vk.h b/runtime/snxvk/src/nx/gpu/vk/vk.h
+index 72bd969..20c0ea2 100644
+--- a/runtime/snxvk/src/nx/gpu/vk/vk.h
++++ b/runtime/snxvk/src/nx/gpu/vk/vk.h
+@@ -661,6 +661,7 @@ void vk_tex_frame(void);    /* a frame was presented: evicts what wasn't used fo
+ 
+ /* gpu/vk/buffer.c: guest memory [gva, gva + len) as a buffer the GPU reads, valid until the next submit */
+ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off);
++int vk_buf_get_part(u64 gva, u64 len, u64 lo, u64 hi, VkBuffer* buf, u64* off); /* pikmin4-recomp patch */
+ /* the cache lines vk_buf_get(gva, len) will read, fetched ahead: step 0 its index slot, step 1 (after step 0 for every
+    range) its entry. For a caller with several ranges to look up, so their misses overlap */
+ void vk_buf_prefetch(u64 gva, u64 len, int step);
