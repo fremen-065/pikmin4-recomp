@@ -96,6 +96,9 @@ through a slower interpreter, and the runtime records each one in `build\Pikmin4
 run `.\scripts\build.ps1 -Python python -Cc gcc` again. It reads the hints and compiles that code natively. Do this
 whenever an area feels slower than it should, or something looks wrong only in a new place.
 
+**After updating**, the first time you play rebuilds the shader cache, so expect a few minutes of stutter while new
+effects compile. It's smooth after that. The cache is cleared on its own whenever the patches change how shaders compile.
+
 ### Settings (`build\Pikmin4.ini`)
 
 | Setting | Default | What it does |
