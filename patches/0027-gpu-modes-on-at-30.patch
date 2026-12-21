@@ -1,0 +1,42 @@
+pikmin4-recomp patch 0027: gpu_texture_lag and gpu_resident on by default in 30 fps mode too
+
+- main.c: auto turns both on at game_fps=30 as well as 60 (0 still turns either off). At the pond
+  on the surface with many Pikmin, 30 fps mode standing still averaged 24-26 fps with them off and
+  ~30 with both on (gpu_resident alone: no change). The game was waiting for textures the GPU was
+  still writing. Calm scenes are unchanged (~31). The ini help text says so.
+
+--- a/runtime/main.c
++++ b/runtime/main.c
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -191,13 +191,16 @@
+ 
+ static const char* ini_get(const char* k, const char* def){ for(int i=0;i<g_ini_n;i++) if(!strcmp(g_ini_k[i],k)) return g_ini_v[i]; return def; }
+ 
+-/* pikmin4-recomp patch: gpu_resident / gpu_texture_lag, 1 on, 0 off, auto (-1) = on with game_fps=60, where they
+-   save ~5 fps; at 30 the game's frame wait hides what they save. Applied after the whole file, as game_fps can come
++/* pikmin4-recomp patch: gpu_resident / gpu_texture_lag, 1 on, 0 off, auto (-1) = on (at 60 they
++   save ~5 fps, at 30 they hold 30 where it dropped to ~25). Applied after the whole file, as game_fps can come
+    after them. The renderer reads them from the environment, gpu_resident only at startup */
+ static int g_opt_tex_lag=-1, g_opt_gpu_res=-1;
+ static void ini_gpu_modes(void){
+   extern int g_opt_game_fps; static int done_lag, done_res;
+-  int lag= g_opt_tex_lag==1 || (g_opt_tex_lag<0 && g_opt_game_fps==60), res= g_opt_gpu_res==1 || (g_opt_gpu_res<0 && g_opt_game_fps==60);
++  /* pikmin4-recomp patch: auto is on at 30 too: at the pond with many Pikmin, 30 fps mode held ~24-26 with them off and
++     ~30 with both on (the game waited for textures the GPU was still writing) */
++  (void)g_opt_game_fps;
++  int lag= g_opt_tex_lag!=0, res= g_opt_gpu_res!=0;
+   if(lag && !done_lag){ done_lag=1;
+ #ifdef _WIN32
+     _putenv("SNX_TEX_LAG=1");
+@@ -295,8 +298,8 @@
+   {"fps_limit","1","1 = 60 FPS, 30 = cap displayed frames at 30 while the game keeps its 60 Hz update rate, 0 = unlimited. F4 toggles between 60 and unlimited"},
+   {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
+   {"async_shaders","1","Vulkan: 1 = while a new shader is compiled for the first time its draws are skipped (an effect shows a few\n;   frames late, no freeze), 0 = wait for it (the game stops up to ~2 s). Compiled shaders are kept for later runs"},
+-  {"gpu_resident","auto","auto = on with game_fps=60, off at 30. Restart to apply. 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
+-  {"gpu_texture_lag","auto","auto = on with game_fps=60, off at 30. 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster at 60 fps; effects driven that way lag a frame"},
++  {"gpu_resident","auto","auto = on (both 30 and 60 fps). Restart to apply. 1 = big buffers a compute shader writes every frame stay on the GPU between\n;   frames instead of being copied from game memory each time (turns on Windows write tracking)"},
++  {"gpu_texture_lag","auto","auto = on (both 30 and 60 fps). 1 = a texture the GPU is still writing this frame shows what it last finished (a frame or\n;   two old) instead of the game waiting for the GPU. Faster; effects driven that way lag a frame"},
+   {"frame_stats","0","1 = log frame times every 10 s (average FPS, 1% low, frames over 25 and 50 ms)"},
+   {"present_async","1","1 = the game hands a finished frame over and goes on while it is shown (as on the console); 0 = it waits\n;   until the renderer has finished that frame (slower: the game and the renderer take turns)"},
+   {"game_fps","30","Pikmin 4 1.0.0: 30 = as on the console, 60 = lift the game's 30 FPS limit (experimental: the game\n;   steps a fixed 1/60 s per frame, so it runs slower than real time whenever it can't hold 60)"},
