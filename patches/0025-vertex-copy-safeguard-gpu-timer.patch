@@ -1,0 +1,75 @@
+pikmin4-recomp patch 0025: safeguard for the partial vertex copy (0023) and test switches
+
+- render.c: a draw whose index data the GPU wrote and memory does not have yet gets its
+  vertex streams copied whole (its range read from memory would be stale). SNX_VB_PART=0
+  turns the partial copy off, for testing.
+- buffer.c/vk.h: vk_buf_gpu_pending(gva, len).
+- swr_settings.c: SNX_GPU_PROFILE=1 turns on the renderer's per-pass GPU timer
+  (vk_gpu_profile), which our ini does not reach.
+
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -1893,6 +1893,13 @@
+     if (copy_stats_on()) g_copy_stage += hi - lo;
+     return 1;
+ }
++/* pikmin4-recomp patch: whether the GPU has results over these bytes that memory doesn't have yet (a draw's or a compute
++   dispatch's output): then the CPU's copy of them, an index buffer read for a draw's vertex range, is stale */
++int vk_buf_gpu_pending(u64 gva, u64 len) {
++    VkBuffer tb;
++    u64 to;
++    return gfx_gpu_src(gva, len, &tb, &to, 0) || vk_compute_gpu_src(gva, len, &tb, &to);
++}
+ /* A draw looks its buffers up one after another, and each lookup waited on two cache misses in a row, its index slot
+    and then the entry the slot names: 88% of buf_get's own time in one game. A caller that knows its ranges first
+    fetches every slot (step 0), then every entry they name (step 1), so the misses overlap */
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -2290,6 +2290,11 @@
+     if (ifmt != 1 && ifmt != 2) return 0;
+     u64 ia = ((u64)r[0x5F2] << 32) | r[0x5F3], iend = ((u64)r[0x5F4] << 32) | r[0x5F5];
+     if (iend < ia || (u64)first + count > (iend - ia + 1) / isz) return 0;
++    /* indices the GPU wrote and memory doesn't have yet would give the wrong range: the stream is copied whole */
++    if (vk_buf_gpu_pending(ia + (u64)first * isz, (u64)count * isz)) {
++        LOG_LIMIT(1, "vulkan: a draw's indices are GPU results not in memory yet: its vertex streams are copied whole\n");
++        return 0;
++    }
+     const u8* p = gmem_ptr(ia + (u64)first * isz, (u64)count * isz);
+     if (!p) return 0;
+     u32 skip = r[0x592], lo = 0xFFFFFFFFu, hi = 0;
+@@ -2520,7 +2525,9 @@
+         vq[nvq].base = pl->key[v] >> 5;
+         vq[nvq].lo = 0;
+         vq[nvq].hi = 0;
+-        if (len >= (256u << 10) && !k->bind[v].divisor && pl->stride[v]) {
++        static int part_on = -1; /* pikmin4-recomp patch: SNX_VB_PART=0 copies whole streams, for testing */
++        if (part_on < 0) { const char* e = getenv("SNX_VB_PART"); part_on = !(e && *e == '0'); }
++        if (part_on && len >= (256u << 10) && !k->bind[v].divisor && pl->stride[v]) {
+             if (!vr) vr = draw_vertex_range(r, indexed, topology, first, count, base_vertex, &vmin, &vmax) ? 1 : -1;
+             u64 st = pl->stride[v], lo = vmin * st, hi = (vmax + 2) * st + (pl->key[v] >> 5) + pl->pad[v];
+             if (vr > 0 && lo < len) {
+--- a/runtime/snxvk/src/nx/gpu/vk/swr_settings.c
++++ b/runtime/snxvk/src/nx/gpu/vk/swr_settings.c
+@@ -2,7 +2,12 @@
+    shaderdec/ folder), set by snxvk_glue.c before the renderer starts. Paths this build stubs stay off: the macro JIT
+    (no LLVM), FFmpeg video decode, and the shipped-shader pass (its loader and RomFS readers aren't ours). */
+ #include "snx_settings.h"
++#include <stdlib.h>
+ void swr_settings_set(float resolution, int shadows, int vsync, int anisotropy, int recording_thread) {
++    /* pikmin4-recomp patch: SNX_GPU_PROFILE=1, the GPU's time per rendering pass in the log (the renderer's [Debug]
++       vk_gpu_profile, which our ini doesn't reach) */
++    const char* gp = getenv("SNX_GPU_PROFILE");
++    if (gp && *gp == '1') g_settings.gpu_profile = 1;
+     g_settings.resolution_scale = resolution;
+     g_settings.shadows = shadows;
+     g_settings.vsync = vsync;
+--- a/runtime/snxvk/src/nx/gpu/vk/vk.h
++++ b/runtime/snxvk/src/nx/gpu/vk/vk.h
+@@ -662,6 +662,7 @@
+ /* gpu/vk/buffer.c: guest memory [gva, gva + len) as a buffer the GPU reads, valid until the next submit */
+ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off);
+ int vk_buf_get_part(u64 gva, u64 len, u64 lo, u64 hi, VkBuffer* buf, u64* off); /* pikmin4-recomp patch */
++int vk_buf_gpu_pending(u64 gva, u64 len);                                          /* pikmin4-recomp patch */
+ /* the cache lines vk_buf_get(gva, len) will read, fetched ahead: step 0 its index slot, step 1 (after step 0 for every
+    range) its entry. For a caller with several ranges to look up, so their misses overlap */
+ void vk_buf_prefetch(u64 gva, u64 len, int step);

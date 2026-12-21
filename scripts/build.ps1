@@ -78,5 +78,6 @@ $ErrorActionPreference = "Continue"
 $code = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 if ($code -ne 0) { throw "recompile failed ($code), see $out\recompile.log" }
-Copy-Item "$root\config\pikmin4.ini" "$out\Pikmin4.ini" -Force
+# the defaults only where there are no settings yet: a rebuild keeps the player's own
+if (-not (Test-Path "$out\Pikmin4.ini")) { Copy-Item "$root\config\pikmin4.ini" "$out\Pikmin4.ini" }
 Write-Host ("Built $out\Pikmin4.exe in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
