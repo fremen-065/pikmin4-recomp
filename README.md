@@ -87,8 +87,7 @@ sh scripts/install-hooks.sh        # optional: the guard that blocks game files 
 
 `build.ps1` applies `patches\` to the submodule, builds the runtime with the Vulkan renderer, audio, movie and
 controller libraries (`scripts\build-runtime.ps1`), recompiles the game into `build\`, and copies the default
-`config\pikmin4.ini` to `build\Pikmin4.ini`. Note that a rebuild resets `build\Pikmin4.ini`, so keep a copy of your own
-settings.
+`config\pikmin4.ini` to `build\Pikmin4.ini` the first time. Later rebuilds keep your own `build\Pikmin4.ini`.
 
 ### Making it faster after you play
 
