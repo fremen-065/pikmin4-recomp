@@ -1,0 +1,74 @@
+pikmin4-recomp patch 0026: buffer textures longer than 16384 texels; shader cache keyed by patch level
+
+- texture.c: a buffer texture longer than a 2D image row (16384 texels) becomes rows of 16384
+  instead of being read as zeros. Pikmin 4 lights from a 983040-texel buffer: walls in front of
+  the camera, ground and objects came out solid black, and some scenes washed out.
+- spirv_translate.c: a 1D TLD fetches texel x at (x & 16383, x >> 14).
+- snxvk_glue.c: the shader caches are keyed by snx_build_info, which now names the patch level
+  ("pikmin4-recomp shaders 26"), so shaders translated before a translator change are dropped.
+- pipeline_file.h: the shader cache file may grow to 1 GiB (256 MiB filled up, after which new
+  shaders were translated again every run).
+
+--- a/runtime/snxvk/src/nx/gpu/vk/texture.c
++++ b/runtime/snxvk/src/nx/gpu/vk/texture.c
+@@ -742,9 +742,13 @@
+         f.sint = 0;
+     }
+     if (type == 6 && f.bpp && w <= UINT32_MAX / f.bpp) pitch = w * f.bpp;
+-    if (type == 6 && w > 16384) { /* the row of a 2D image: drawing has no texel buffer binding for it */
+-        LOG_LIMIT(1, "vulkan: a buffer texture of %u texels is longer than a texture row here (read as zeros)\n", w);
+-        return NULL;
++    if (type == 6 && w > 16384) {
++        /* pikmin4-recomp patch: drawing has no texel buffer binding, and a 2D image's row holds 16384 texels: a longer
++           buffer is rows of 16384, and the shader's 1D fetch takes texel x at (x & 16383, x >> 14) (spirv_translate.c
++           TLD). Read as zeros before, it blacked out what Pikmin 4 lights from a 983040-texel buffer */
++        h = (w + 16383) / 16384;
++        w = 16384;
++        if (f.bpp) pitch = w * f.bpp;
+     }
+     if (!f.bpp || !w || w > 16384 || h > 16384 || d > 2048) return NULL;
+     if ((u64)w * h * d * (f.bw > 1 ? 1 : f.bpp) > (512ull << 20)) return NULL;
+--- a/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
++++ b/runtime/snxvk/src/nx/gpu/shader/spirv_translate.c
+@@ -6140,6 +6140,17 @@
+                                                                      spv_emit_constant_u32(&c->emit, c->u32_type, 8),
+                                                                      four));
+             }
++            if (type == 0 && !array) {
++                /* pikmin4-recomp patch: a 1D fetch's texel x is at (x & 16383, x >> 14): a buffer longer than a row is
++                   rows of 16384 (texture.c tex_from_tic); a 1D texture is one row, x < 16384 */
++                u32 xu = spv_emit_bitcast(&c->emit, c->u32_type, x);
++                y = spv_emit_bitcast(&c->emit, i32_type,
++                                     spv_emit_shift_right_u32(&c->emit, c->u32_type, xu,
++                                                              spv_emit_constant_u32(&c->emit, c->u32_type, 14)));
++                x = spv_emit_bitcast(&c->emit, i32_type,
++                                     spv_emit_bitwise_and_u32(&c->emit, c->u32_type, xu,
++                                                              spv_emit_constant_u32(&c->emit, c->u32_type, 16383)));
++            }
+             u32 coord = z ? spv_emit_vec3_construct(&c->emit, vec3_i32, x, y, z)
+                           : spv_emit_vec2_construct(&c->emit, vec2_i32, x, y);
+             u32 sample =
+--- a/runtime/snxvk/src/nx/gpu/vk/pipeline_file.h
++++ b/runtime/snxvk/src/nx/gpu/vk/pipeline_file.h
+@@ -22,7 +22,7 @@
+ #define PF_PIPE    2
+ #define PF_SCAN    3 /* the shipped programs' walk (gpu/shipped_pass.c) read a file, or all of them: two u64s */
+ #define PF_SHIPREF 4 /* a shader of the shipped file, by where its record starts there and the record's check */
+-#define PF_MAX     (256u << 20) /* past this size nothing more is appended */
++#define PF_MAX     (1024u << 20) /* past this size nothing more is appended (pikmin4-recomp patch: 256 MiB filled up) */
+ #define PF_REC     16           /* a record's header: type, payload bytes, check */
+ /* a shader record: this, then ncbr constant buffer reads ({idx, off, ok, v}, VkCbRead's words) and nspv SPIR-V
+    words. Everything vk_shader_get keys a shader by and checks a found one with */
+--- a/runtime/snxvk_glue.c
++++ b/runtime/snxvk_glue.c
+@@ -99,7 +99,9 @@
+ int plat_setenv(const char* name, const char* value){ char b[600]; snprintf(b,sizeof b,"%s=%s",name,value? value : ""); SetEnvironmentVariableA(name,value); return _putenv(b); }
+ u32 plat_tid(void){ return (u32)GetCurrentThreadId(); }
+ const char* snx_build_commit(void){ return "b5f4f14f2bfc"; }
+-const char* snx_build_info(void){ return "ScarletNX renderer b5f4f14f2bfc in the SwitchRecomp runtime"; }
++/* pikmin4-recomp patch: the shader caches are keyed by this text: the patch level in it drops shaders translated
++   before a translator change (bump it with every patch that changes what shaders translate to) */
++const char* snx_build_info(void){ return "ScarletNX renderer b5f4f14f2bfc in the SwitchRecomp runtime, pikmin4-recomp shaders 26"; }
+ char* snx_executable(const char* argv0){ (void)argv0; char b[1300]; snprintf(b,sizeof b,"%s%s.exe",g_exedir,g_exename); return _strdup(b); }
+ char* snx_format(const char* fmt, ...){ va_list a; va_start(a,fmt); int n=vsnprintf(NULL,0,fmt,a); va_end(a); if(n<0) return NULL;
+   char* p=malloc((size_t)n+1); if(!p) return NULL; va_start(a,fmt); vsnprintf(p,(size_t)n+1,fmt,a); va_end(a); return p; }
