@@ -1,0 +1,81 @@
+pikmin4-recomp patch 0031: a draw's texture handles read through one pointer per constant buffer
+
+- render.c: a draw stage's texture handle words are read through one host pointer per constant
+  buffer, over the span its textures' words take (one check for GPU results there), instead of a
+  guest read per word. Bindless handles of two halves were ~1.2 million guest reads a second at the
+  pond in Pikmin 4. Same words; a buffer with no contiguous host mapping reads word by word.
+  Profiled standing at the pond at 60 fps: renderer thread 91% -> 89% busy; the pending-result
+  lookups of those reads left the profile's top list, landing GPU-held pages grew 0.5%.
+
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -775,6 +775,51 @@
+     }
+     return h;
+ }
++/* pikmin4-recomp patch: draw_handles, a draw stage's texture handles read through one host pointer per constant buffer,
++   over the span its textures' handle words take (one check for GPU results there), instead of a guest read per word:
++   bindless handles of two halves were ~1.2 million guest reads a second at the pond in Pikmin 4 */
++typedef struct {
++    u32 idx;
++    const u8* p; /* NULL: read word by word */
++} CbView;
++static const u8* cb_view(CbView* v, int* nv, const GpuChannel* ch, int stage, u32 tcb, const ShTex* tex, int nt, u32 idx) {
++    for (int k = 0; k < *nv; k++)
++        if (v[k].idx == idx) return v[k].p;
++    u64 cba = idx < 18 ? ch->cbind[stage][idx] : 0;
++    u64 lo = ~0ull, hi = 0;
++    for (int i = 0; i < nt && cba; i++) {
++        const ShTex* st = &tex[i];
++        if (st->flags & SNX_TEX_INDEXED) continue;
++        u64 o[2] = {~0ull, ~0ull};
++        if (((st->bindless ? st->bl_cbuf : tcb) & 31) == idx) o[0] = (u64)st->cbuf_off * 4;
++        if (st->bindless && st->bl2 && (st->bl2_cbuf & 31) == idx) o[1] = (u64)st->bl2_off * 4;
++        for (int j = 0; j < 2; j++)
++            if (o[j] != ~0ull) {
++                if (o[j] < lo) lo = o[j];
++                if (o[j] + 4 > hi) hi = o[j] + 4;
++            }
++    }
++    const u8* p = cba && hi > lo && hi - lo <= 65536 ? gmem_ptr(cba + lo, hi - lo) : NULL;
++    if (p) p -= lo;
++    if (*nv < 4) v[(*nv)++] = (CbView){idx, p};
++    return p;
++}
++static u32 cb_word(const GpuChannel* ch, int stage, u32 idx, u64 off, const u8* p) {
++    u64 cba = idx < 18 ? ch->cbind[stage][idx] : 0;
++    if (!cba) return 0;
++    if (p) {
++        u32 w;
++        memcpy(&w, p + off, 4);
++        return w;
++    }
++    return gmem_r32(cba + off);
++}
++static u32 tex_handle_v(CbView* v, int* nv, const GpuChannel* ch, int stage, u32 tcb, const ShTex* st, const ShTex* tex, int nt) {
++    u32 ci = (st->bindless ? st->bl_cbuf : tcb) & 31, c2i = st->bl2_cbuf & 31;
++    u32 h = cb_word(ch, stage, ci, (u64)st->cbuf_off * 4, cb_view(v, nv, ch, stage, tcb, tex, nt, ci));
++    if (st->bindless && st->bl2) h |= cb_word(ch, stage, c2i, (u64)st->bl2_off * 4, cb_view(v, nv, ch, stage, tcb, tex, nt, c2i));
++    return h;
++}
+ 
+ /* a texture binding of a draw: the headers its handle names, and the texture */
+ typedef struct {
+@@ -1615,6 +1660,8 @@
+         !tex_tables_set(ch, stage, s, table_first, table_count, rt, zt, n,
+                         s->si.nimg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &d, set))
+         return VK_NULL_HANDLE;
++    CbView cbv[4]; /* pikmin4-recomp patch: draw_handles */
++    int ncbv = 0;
+     for (int i = 0; i < nt; i++) {
+         ShTex* st = &s->si.tex[i];
+         if (st->flags & SNX_TEX_INDEXED) continue;
+@@ -1624,7 +1671,7 @@
+             plain.shadow = 0;
+             st = &plain;
+         }
+-        u32 handle = tex_handle(ch, stage, tcb, st);
++        u32 handle = tex_handle_v(cbv, &ncbv, ch, stage, tcb, st, s->si.tex, nt);
+         /* what fs_key resolved, unless it is a render target or a copy of one: a crop of the same target at
+            another size, for another stage, replaces it. Other textures stay until the next present */
+         TexRes own, *x = res ? &res[i] : NULL;
