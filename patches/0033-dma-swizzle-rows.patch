@@ -1,0 +1,34 @@
+pikmin4-recomp patch 0033: CPU copies into block-linear surfaces work out each row's address once
+
+- dma.c dst_write: the row part of the block-linear offset (bl_off) is computed once a row, not
+  every 16 bytes, and whole 16-byte runs are copied inline instead of a C library call each. Same
+  offsets (checked against bl_off on 200,000 random surfaces and points).
+  Profiled standing at the pond at 60 fps: dst_write 3.1% -> 2.5% of the renderer thread, C
+  library 11.6% -> 9.5%.
+
+--- a/runtime/snxvk/src/nx/gpu/vk/dma.c
++++ b/runtime/snxvk/src/nx/gpu/vk/dma.c
+@@ -210,11 +210,21 @@
+         }
+         u32 y = d->oy + i;
+         if (y >= d->h) break;
++        /* pikmin4-recomp patch: dma_rows, bl_off's row part once a row and whole 16-byte runs copied inline: the same
++           offsets, without its divisions and a C library call each 16 bytes */
++        u64 gobs_x = ((u64)d->wb + 63) >> 6, bh_rows = (u64)8 << d->bh;
++        u64 rows = ((((u64)d->h + 7) >> 3) + (1u << d->bh) - 1) >> d->bh, bsize = (u64)512 << (d->bh + d->bd);
++        u64 gob = ((y % bh_rows) >> 3) + ((u64)(d->z & ((1u << d->bd) - 1)) << d->bh);
++        u32 yi = y & 7;
++        u64 rowoff = ((u64)(d->z >> d->bd) * rows + y / bh_rows) * gobs_x * bsize + gob * 512 + (yi >> 1) * 64 + (yi & 1) * 16;
+         for (j = 0; j < o->line_out;) { /* 16-byte runs are contiguous in a GOB */
+             u32 x = d->ox + j, n = 16 - (x & 15);
+             if (n > o->line_out - j) n = o->line_out - j;
+-            u8* p = base + bl_off(d, x, y);
+-            if (line)
++            u32 xi = x & 63;
++            u8* p = base + rowoff + (u64)(x >> 6) * bsize + (xi >> 5) * 256 + ((xi >> 4) & 1) * 32 + (xi & 15);
++            if (line && n == 16)
++                __builtin_memcpy(p, line + j, 16);
++            else if (line)
+                 memcpy(p, line + j, n);
+             else
+                 for (k = 0; k < n; k++) p[k] = elem[(j + k) % es];
