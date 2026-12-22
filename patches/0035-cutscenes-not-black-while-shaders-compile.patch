@@ -1,0 +1,125 @@
+pikmin4-recomp patch 0035: cutscenes don't go black while their shaders are made; a frame watch for tests
+
+- record.c async_fullscreen: with async_shaders=1, a draw whose new pipeline is still being made
+  is skipped, except a full-screen pass (3-4 vertices or up to 6 indices, one instance), which
+  now waits for its pipeline. Skipping one blanked the whole picture (lighting, tone mapping,
+  the final copy): the opening cutscenes of a new game were black for 22 s and 11 s while the
+  subtitles and dialogue boxes still showed, and fine once the shaders were cached. With an
+  empty shader cache they now render; long frames over the first 330 s: 7 (was 20).
+- renderer.c / backend_win32.c frame_watch (test runs only): SNX_WATCH=ms takes a shot every
+  ms milliseconds into captures/watch/ (0: every frame); SNX_SHOT_STEP=n makes shots n times
+  smaller and logs each one's brightness on a 16x9 grid ("watch:" lines), for finding black
+  and flickering frames in a long run without looking at every shot.
+
+--- a/runtime/snxvk/src/nx/gpu/vk/record.c
++++ b/runtime/snxvk/src/nx/gpu/vk/record.c
+@@ -324,6 +324,21 @@
+ VkPipeline vk_pipeline_try(VkPipeline h);
+ static u64 g_rec_async_skips;
+ static int g_rec_async_skip;
++/* pikmin4-recomp patch: async_fullscreen, the pipeline a skipped draw is waiting for: a full-screen pass (a triangle or
++   quad, one instance) waits for it instead of being skipped, since skipping one blanks the whole picture (lighting,
++   tone mapping, the final copy): cutscenes in Pikmin 4 went black for seconds while their shaders were made */
++static VkPipeline g_rec_async_pipe;
++static u64 g_rec_async_waits;
++static int rec_fullscreen_wait(VkCommandBuffer cb, u32 count, u32 instances, u32 most) {
++    if (!g_rec_async_skip || instances != 1 || count > most || count < 3) return 0;
++    VkPipeline pipe = vk_pipeline_resolve(g_rec_async_pipe);
++    if (!pipe) return 0;
++    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++    g_rec_async_skip = 0;
++    g_rec_unbound = 0;
++    if (!g_rec_async_waits++) LOG("vulkan: async_shaders: full-screen passes wait for their pipeline\n");
++    return 1;
++}
+ int vk_pipeline_pending(VkPipeline h);
+ static void bind_pipeline_run(const void* p) {
+     const BindPipelineArgs* x = p;
+@@ -335,6 +350,7 @@
+         pipe = vk_pipeline_try(x->p);
+         if (!pipe && vk_pipeline_pending(x->p)) {
+             g_rec_async_skip = 1;
++            g_rec_async_pipe = x->p;
+             if (!g_rec_async_skips++) LOG("vulkan: async_shaders: draws skipped while their pipeline is made\n");
+         }
+     } else
+@@ -364,6 +380,7 @@
+ } DrawArgs;
+ static void draw_run(const void* p) {
+     const DrawArgs* x = p;
++    rec_fullscreen_wait(x->cb, x->a1, x->a2, 4); /* pikmin4-recomp patch: async_fullscreen */
+     if (!rec_drop_draw()) vkCmdDraw(x->cb, x->a1, x->a2, x->a3, x->a4);
+ }
+ void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
+@@ -383,6 +400,7 @@
+ } DrawIndexedArgs;
+ static void draw_indexed_run(const void* p) {
+     const DrawIndexedArgs* x = p;
++    rec_fullscreen_wait(x->cb, x->a1, x->a2, 6); /* pikmin4-recomp patch: async_fullscreen */
+     if (!rec_drop_draw()) vkCmdDrawIndexed(x->cb, x->a1, x->a2, x->a3, x->a4, x->a5);
+ }
+ void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 first_index, i32 vertex_offset,
+--- a/runtime/snxvk/src/nx/gpu/vk/renderer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+@@ -738,17 +738,43 @@
+     /* the pixels as the device wrote them, little-endian words: the hash is the same on every host */
+     const u8* px = p;
+     for (u64 i = 0; i < (u64)w * h; i++) hash = (hash ^ snx_ld_le32(px + i * 4)) * 1099511628211ull;
++    /* pikmin4-recomp patch: frame_watch, SNX_SHOT_STEP=n (test runs) writes every nth pixel of every nth row and logs
++       the shot's brightness on a 16x9 grid (0-255 means of R+G+B/3), for finding black and flickering frames in a run
++       of automatic shots (SNX_WATCH) without looking at each */
++    static int shot_step = -1;
++    if (shot_step < 0) {
++        const char* e = getenv("SNX_SHOT_STEP");
++        shot_step = e ? atoi(e) : 0;
++        if (shot_step < 0) shot_step = 0;
++    }
++    if (shot_step && w >= 16 && h >= 9) {
++        u64 sum[144] = {0}, cnt[144] = {0};
++        for (u32 yy = 0; yy < h; yy += 2)
++            for (u32 xx = 0; xx < w; xx += 2) {
++                const u8* q = px + ((u64)yy * w + xx) * 4;
++                u32 c = (yy * 9 / h) * 16 + xx * 16 / w;
++                sum[c] += (u32)q[0] + q[1] + q[2];
++                cnt[c] += 3;
++            }
++        char line[1024];
++        int o = 0;
++        for (int c = 0; c < 144; c++) o += snprintf(line + o, sizeof line - o, "%s%u", c ? " " : "", (u32)(cnt[c] ? sum[c] / cnt[c] : 0));
++        LOG("watch: %s %s\n", path ? path : "-", line);
++    }
+     if (path) {
+         char fn[1100];
+         snprintf(fn, sizeof fn, "%s.ppm", path);
+         FILE* f = fopen(fn, "wb");
+         int ok = f != NULL;
++        u32 st = shot_step > 1 ? (u32)shot_step : 1; /* pikmin4-recomp patch: frame_watch */
+         if (f) {
+-            fprintf(f, "P6\n%u %u\n255\n", w, h);
+-            for (u64 i = 0; i < (u64)w * h && ok; i++) {
+-                u8 rgb[3] = {px[i * 4], px[i * 4 + 1], px[i * 4 + 2]};
+-                ok = fwrite(rgb, 1, 3, f) == 3;
+-            }
++            fprintf(f, "P6\n%u %u\n255\n", w / st, h / st);
++            for (u32 yy = 0; yy < h / st * st && ok; yy += st)
++                for (u32 xx = 0; xx < w / st * st && ok; xx += st) {
++                    u64 i = (u64)yy * w + xx;
++                    u8 rgb[3] = {px[i * 4], px[i * 4 + 1], px[i * 4 + 2]};
++                    ok = fwrite(rgb, 1, 3, f) == 3;
++                }
+             ok = fclose(f) == 0 && ok;
+         }
+         if (!ok) WARN_LIMIT(1, "vulkan: the screenshot %s couldn't be written\n", fn);
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -494,6 +494,10 @@
+ 
+ void frontend_frame(void){
+   extern u64 gpu_gl_screenshot(const char* path);
++  /* pikmin4-recomp patch: frame_watch, SNX_WATCH=ms (test runs) takes a shot every ms milliseconds (0: every frame) into
++     captures/watch/, numbered by frame; with SNX_SHOT_STEP they're small and their brightness grid is logged */
++  { static int wms=-2; static u64 wlast; if(wms==-2){ const char* e=getenv("SNX_WATCH"); wms= e? atoi(e) : -1; if(wms>=0) CreateDirectoryA("captures",NULL), CreateDirectoryA("captures/watch",NULL); }
++    if(wms>=0 && g_frames>0){ u64 tn=plat_ns(); if(!wlast || tn-wlast>=(u64)wms*1000000ull){ wlast=tn; char p[MAX_PATH]; snprintf(p,sizeof p,"captures/watch/f%07d",g_frames); gpu_gl_screenshot(p); } } }
+   if(g_shot_req){ g_shot_req=0; char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t); CreateDirectoryA("captures",NULL);
+     snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond); gpu_gl_screenshot(p);
+     /* pikmin4-recomp patch: shot_note, each F3 shot named in the log with the modes it ran in, so a screenshot of a
