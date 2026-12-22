@@ -1,0 +1,52 @@
+pikmin4-recomp patch 0029: GPU address runs remembered per thread until a mapping changes
+
+- nvdrv.c gmmu_run: the contiguous run found from a page is kept (256 entries a thread) and reused
+  until any GPU mapping changes (a generation bumped after the table is written). Before, every call
+  walked the page table a page at a time: the renderer asks for the same buffers every draw, and a
+  4 MB buffer was 1000 lookups. Same results.
+  Profiled standing at the pond at 60 fps: GMMU lookups 8.3% of the renderer thread before, 5.6% after.
+  Frame rates there vary more between runs than this changes (27.7-36.0 fps with either).
+
+--- a/runtime/nvdrv.c
++++ b/runtime/nvdrv.c
+@@ -27,11 +27,23 @@
+   u64 p=gva>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF;
+   u64* t=gmmu[i]; if(!t) return 0; u64 e=t[j]; if(!(e&1)) return 0; return (e&~1ull)+(gva&0xFFF); }
+ 
++/* pikmin4-recomp patch: gmmu_run_memo, the runs last found from a page, per thread, until a mapping changes: the
++   renderer asks for the same buffers' runs every draw, a page at a time each (4 MB is 1000 lookups) */
++static volatile u32 g_gmmu_gen=1;
++typedef struct { u32 gen, done; u64 page, cpu, len; } GRunMemo;   /* len bytes from page map to cpu on; done: a break ends them */
++static _Thread_local GRunMemo t_grm[256];
+ /* the longest run from gva (up to max) that maps to contiguous guest memory, and where it starts */
+ u64 gmmu_run(u64 gva, u64 max, u64* cpu){
+-  if(!max) return 0; u64 c=gmmu_translate(gva); if(!c) return 0; *cpu=c;
+-  u64 n=0x1000-(gva&0xFFF), want=(c&~0xFFFull)+0x1000;
+-  while(n<max){ u64 e=gmmu_translate(gva+n); if(!e || (e&~0xFFFull)!=want) break; n+=0x1000; want+=0x1000; }
++  if(!max) return 0;
++  u64 page=gva&~0xFFFull, in=gva&0xFFF; u32 gen=__atomic_load_n(&g_gmmu_gen,__ATOMIC_ACQUIRE);
++  GRunMemo* m=&t_grm[(u32)((page>>12)*0x9E3779B1u)>>24];
++  if(m->gen!=gen || m->page!=page){
++    u64 c=gmmu_translate(page); if(!c) return 0;
++    m->gen=gen; m->page=page; m->cpu=c; m->len=0x1000; m->done=0; }
++  *cpu=m->cpu+in;
++  u64 want=m->cpu+m->len;
++  while(!m->done && m->len-in<max){ u64 e=gmmu_translate(page+m->len); if(!e || e!=want){ m->done=1; break; } m->len+=0x1000; want+=0x1000; }
++  u64 n=m->len-in;
+   return n<max? n : max; }
+ 
+ extern void snxvk_map_begin(u64,u64), snxvk_map_end(u64,u64), snxvk_kick(void);
+@@ -101,11 +113,13 @@
+   pm_lock(&g_runs_lk); runs_cut(gva,size); if(size) runs_push((GRun){gva,cpu,size});
+   for(u64 o=0;o<size;o+=0x1000){ u64 p=(gva+o)>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF;
+     if(!gmmu[i]) gmmu[i]=calloc(4096,8); gmmu[i][j]=(cpu+o)|1; }
++  __atomic_add_fetch(&g_gmmu_gen,1,__ATOMIC_ACQ_REL);   /* pikmin4-recomp patch: gmmu_run_memo, after the table changed */
+   pm_unlock(&g_runs_lk); snxvk_map_end(gva,size); }
+ 
+ static void gmmu_unmap(u64 gva, u64 size){ snxvk_map_begin(gva,size);
+   pm_lock(&g_runs_lk); runs_cut(gva,size);
+   for(u64 o=0;o<size;o+=0x1000){ u64 p=(gva+o)>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF; if(gmmu[i]) gmmu[i][j]=0; }
++  __atomic_add_fetch(&g_gmmu_gen,1,__ATOMIC_ACQ_REL);   /* pikmin4-recomp patch: gmmu_run_memo, after the table changed */
+   pm_unlock(&g_runs_lk); snxvk_map_end(gva,size); }
+ 
+ typedef struct { u64 gva, size; u32 h; u64 off; } GMap;
