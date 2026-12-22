@@ -1,0 +1,179 @@
+pikmin4-recomp patch 0034: evidence for bug reports without copying files by hand
+
+- plat.c log_keep: before a run starts its log, the last run's Pikmin4.log is moved to
+  logs/Pikmin4-<date>-<time>.log (when it was last written). The newest 10 are kept, at most
+  400 MB together. SNX_LOG_KEEP=0 turns it off (test harnesses that copy the log themselves).
+- backend_win32.c shot_note: each F3 screenshot writes a log line with its file name, frame
+  number and the modes it ran in (game_fps, gpu_texture_lag, gpu_resident, async_shaders).
+- kernel.c / nvdrv.c / plat.c / snxvk_glue.c stall_stacks: the "N s without a new image" report
+  says which runtime GPU locks are held (GPU mappings, nvmap, syncpoints, renderer) and which
+  host thread holds the renderer lock, and for that thread and any game thread stuck in host
+  code lists the runtime's return addresses found on its stack (a plain scan from the stack
+  pointer: unwinding another thread's stack crashed the game).
+
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -14,6 +14,32 @@
+ 
+ __thread FILE* g_log_redirect;   /* redirect for the threads.txt dumps so they don't end up in the log, it's per
+                                     thread so the other threads keep logging like normal */
++/* pikmin4-recomp patch: log_keep, the last run's log moved into logs/ (named by when it was last written) before a new
++   one starts, so a glitch's log survives the next start: the newest LOG_KEEP_N are kept, and no more than LOG_KEEP_MB
++   together. SNX_LOG_KEEP=0 turns it off (test harnesses that copy the log themselves) */
++#define LOG_KEEP_N 10
++#define LOG_KEEP_MB 400
++#if defined(_WIN32)
++#include <windows.h>
++static int log_keep_cmp(const void* a, const void* b){ return CompareFileTime((const FILETIME*)b,(const FILETIME*)a); }   /* newest first */
++static void log_keep(const char* path){
++  const char* e=getenv("SNX_LOG_KEEP"); if(e && *e=='0') return;
++  WIN32_FILE_ATTRIBUTE_DATA a; if(!GetFileAttributesExA(path,GetFileExInfoStandard,&a) || (!a.nFileSizeHigh && !a.nFileSizeLow)) return;
++  char dir[1200]; snprintf(dir,sizeof dir,"%slogs",g_exedir); CreateDirectoryA(dir,NULL);
++  FILETIME lt; SYSTEMTIME t; FileTimeToLocalFileTime(&a.ftLastWriteTime,&lt); FileTimeToSystemTime(&lt,&t);
++  char to[1300]; snprintf(to,sizeof to,"%s\\%s-%04d%02d%02d-%02d%02d%02d.log",dir,g_exename[0]?g_exename:"switchrecomp",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
++  if(!MoveFileExA(path,to,MOVEFILE_REPLACE_EXISTING|MOVEFILE_COPY_ALLOWED)) return;
++  /* the oldest go past the count or the size */
++  struct { FILETIME t; u64 size; char name[MAX_PATH]; } f[256]; int n=0;
++  char pat[1300]; snprintf(pat,sizeof pat,"%s\\*.log",dir);
++  WIN32_FIND_DATAA fd; HANDLE h=FindFirstFileA(pat,&fd);
++  if(h!=INVALID_HANDLE_VALUE){ do{ if(n<256 && !(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)){ f[n].t=fd.ftLastWriteTime; f[n].size=((u64)fd.nFileSizeHigh<<32)|fd.nFileSizeLow; snprintf(f[n].name,MAX_PATH,"%s",fd.cFileName); n++; } }while(FindNextFileA(h,&fd)); FindClose(h); }
++  qsort(f,n,sizeof f[0],log_keep_cmp);
++  u64 total=0;
++  for(int i=0;i<n;i++){ total+=f[i].size; if(i>=LOG_KEEP_N || (i>0 && total>(u64)LOG_KEEP_MB<<20)){ char d[1300]; snprintf(d,sizeof d,"%s\\%s",dir,f[i].name); DeleteFileA(d); } } }
++#else
++static void log_keep(const char* path){ (void)path; }
++#endif
+ void logf_(int lvl, const char* fmt, ...){
+   if(!g_logm_ok){ pm_init(&g_logm); g_logm_ok=1; }
+   char buf[2048]; va_list ap; va_start(ap,fmt); vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+@@ -21,7 +47,7 @@
+   static u64 t0; u64 now=plat_ns(); if(!t0) t0=now;
+   char tb[24]; snprintf(tb,sizeof tb,"[%7.2f] ",(double)(now-t0)/1e9);
+   pm_lock(&g_logm);
+-  if(!g_logf){ char p[1200]; snprintf(p,sizeof p,"%s%s.log",g_exedir,g_exename[0]?g_exename:"switchrecomp"); g_logf=fopen(p,"w"); }
++  if(!g_logf){ char p[1200]; snprintf(p,sizeof p,"%s%s.log",g_exedir,g_exename[0]?g_exename:"switchrecomp"); log_keep(p); g_logf=fopen(p,"w"); }   /* pikmin4-recomp patch: log_keep */
+   if(g_logf){ static int bol=1; if(bol) fputs(tb,g_logf); fputs(buf,g_logf); size_t L=strlen(buf); bol= L && buf[L-1]=='\n'; fflush(g_logf); }
+   if(lvl<=1 || g_verbose>=2) fputs(buf,stderr);
+   pm_unlock(&g_logm);
+@@ -331,6 +357,29 @@
+   CONTEXT cx; memset(&cx,0,sizeof cx); cx.ContextFlags=CONTEXT_CONTROL; int ok=GetThreadContext((HANDLE)h,&cx)!=0; ResumeThread((HANDLE)h);
+   if(ok) *pc=cx.Rip; return ok; }
+ 
++/* pikmin4-recomp patch: stall_stacks, the return addresses into this program's own code found on a host thread's
++   stack (a scan from its stack pointer, no unwinding: RtlVirtualUnwind from another thread crashed the game), for a
++   thread stuck in a Windows wait in the stall report: which of the runtime's waits it is in */
++int plat_thread_stack(void* h, u64* out, int max){
++  static u64 lo, hi; if(!hi){ HMODULE m=GetModuleHandleA(NULL); IMAGE_DOS_HEADER* d=(IMAGE_DOS_HEADER*)m; IMAGE_NT_HEADERS* nt=(IMAGE_NT_HEADERS*)((u8*)m+d->e_lfanew);
++    IMAGE_SECTION_HEADER* sh=IMAGE_FIRST_SECTION(nt); lo=hi=(u64)(uintptr_t)m;
++    for(int i=0;i<nt->FileHeader.NumberOfSections;i++) if(sh[i].Characteristics&IMAGE_SCN_MEM_EXECUTE){ lo=(u64)(uintptr_t)m+sh[i].VirtualAddress; hi=lo+sh[i].Misc.VirtualSize; break; } }
++  if(!h || SuspendThread((HANDLE)h)==(DWORD)-1) return 0;
++  CONTEXT cx; memset(&cx,0,sizeof cx); cx.ContextFlags=CONTEXT_CONTROL; int n=0;
++  if(GetThreadContext((HANDLE)h,&cx)){ MEMORY_BASIC_INFORMATION mb;
++    if(VirtualQuery((void*)(uintptr_t)cx.Rsp,&mb,sizeof mb) && mb.State==MEM_COMMIT && !(mb.Protect&(PAGE_GUARD|PAGE_NOACCESS))){
++      u64 end=(u64)(uintptr_t)mb.BaseAddress+mb.RegionSize, a=cx.Rsp&~7ull; if(end>a+0x10000) end=a+0x10000;
++      if(cx.Rip>=lo && cx.Rip<hi && n<max) out[n++]=cx.Rip;
++      for(;a+8<=end && n<max;a+=8){ u64 v=*(const u64*)(uintptr_t)a; if(v>=lo && v<hi) out[n++]=v; } } }
++  ResumeThread((HANDLE)h); return n; }
++void plat_log_thread_stack(void* h, const char* what){
++  u64 st[24]; int n=plat_thread_stack(h,st,24); if(!n) return;
++  u64 base=(u64)(uintptr_t)GetModuleHandleA(NULL);
++  LOG("    %s, runtime return addresses on its stack (scan, newest first):",what);
++  for(int i=0;i<n;i++) LOG("%s +%llx",(i%8==0)?"\n     ":"",(unsigned long long)(st[i]-base)); LOG("\n"); }
++void plat_log_tid_stack(u32 tid, const char* what){ HANDLE h=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,tid); if(!h) return;
++  plat_log_thread_stack(h,what); CloseHandle(h); }
++
+ /* module name + offset of a host address */
+ int plat_addr_module(u64 a, char* name, int n, u64* off){ HMODULE hm=NULL;
+   if(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)(uintptr_t)a,&hm) || !hm) return 0;
+@@ -635,6 +684,8 @@
+ void plat_thread_forget(void* h){ (void)h; }
+ 
+ int plat_thread_pc(void* h, u64* pc){ (void)h; (void)pc; return 0; }
++void plat_log_thread_stack(void* h, const char* what){ (void)h; (void)what; }
++void plat_log_tid_stack(u32 tid, const char* what){ (void)tid; (void)what; }
+ 
+ int plat_addr_module(u64 a, char* name, int n, u64* off){ (void)a; (void)name; (void)n; (void)off; return 0; }
+ int plat_text_input(const u16* def, u16* out, int max){ (void)def; (void)out; (void)max; return -1; }
+--- a/runtime/rt.h
++++ b/runtime/rt.h
+@@ -37,7 +37,7 @@
+ int  plat_thread(PThreadFn fn, void* arg, size_t stack);
+ void plat_thread_low_priority(void);
+ void plat_thread_exit(void);
+-void* plat_thread_self(void); void plat_thread_forget(void* h); int plat_thread_pc(void* h, u64* pc); int plat_addr_module(u64 a, char* name, int n, u64* off);
++void* plat_thread_self(void); void plat_thread_forget(void* h); int plat_thread_pc(void* h, u64* pc); void plat_log_thread_stack(void* h, const char* what); void plat_log_tid_stack(u32 tid, const char* what); int plat_addr_module(u64 a, char* name, int n, u64* off);
+ void plat_sleep_ns(i64 ns);
+ void plat_yield(void);
+ /* polling wait step: spin a bit, then yield, then sleep 100 us. plain yield loops burn a whole core on 2 core CPUs
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -858,6 +858,8 @@
+     if(j==nh){ if(nh==16) continue; nh++; H[j].ga=ga; H[j].lo=H[j].hi=off; snprintf(H[j].mod,sizeof H[j].mod,"%s",mod); H[j].c=0; }
+     H[j].c++; if(off<H[j].lo) H[j].lo=off; if(off>H[j].hi) H[j].hi=off; }
+   LOG("    thread %llu: where it runs (%d samples, 2 ms apart):\n",(unsigned long long)t->id,n);
++  { int host=0; for(int j=0;j<nh;j++) if(H[j].mod[0]) host+=H[j].c;   /* pikmin4-recomp patch: stall_stacks */
++    if(host*2>n) plat_log_thread_stack(h,"  in host code"); }
+   u64 hot=0; int hc=0;
+   for(int r=0;r<nh;r++){ int b=-1; for(int j=0;j<nh;j++) if(H[j].c>0 && (b<0 || H[j].c>H[b].c)) b=j; if(b<0) break;
+     if(H[b].mod[0]) LOG("      %3d%%  %s+%llx\n",H[b].c*100/n,H[b].mod,(unsigned long long)H[b].lo);
+@@ -872,7 +874,9 @@
+ 
+ /* threads.txt: per-thread state, used when the screen stops changing */
+ void kernel_dump_threads(void);
+-void kernel_dump_threads_stall(void){ extern void gpu_gl_stall_report(void); gpu_gl_stall_report(); g_dump_sample=1; kernel_dump_threads(); g_dump_sample=0; }
++void kernel_dump_threads_stall(void){ extern void gpu_gl_stall_report(void); gpu_gl_stall_report();
++  { extern void nvdrv_lock_report(void); nvdrv_lock_report(); }   /* pikmin4-recomp patch: stall_stacks */
++  g_dump_sample=1; kernel_dump_threads(); g_dump_sample=0; }
+ 
+ void kernel_dump_threads(void){
+   static const char* kinds[]={"running/in svc","objects","mutex","condvar","address"};
+--- a/runtime/nvdrv.c
++++ b/runtime/nvdrv.c
+@@ -377,3 +377,13 @@
+   gmmu=calloc(GL1,sizeof(u64*));
+   svc_register("nvdrv",new_nvdrv); svc_register("nvdrv:a",new_nvdrv); svc_register("nvdrv:s",new_nvdrv); svc_register("nvdrv:t",new_nvdrv);
+ }
++
++/* pikmin4-recomp patch: stall_stacks, the runtime's GPU locks in the stall report: which are held, and where the
++   renderer lock's holder is */
++int pm_trylock(PMutex* m);
++void nvdrv_lock_report(void){ extern u32 snxvk_lock_owner(void); extern u32 plat_tid(void); u32 o=snxvk_lock_owner();
++  int runs=pm_trylock(&g_runs_lk); if(runs) pm_unlock(&g_runs_lk);
++  int nv=pm_trylock(&g_nvlock); if(nv) pm_unlock(&g_nvlock);
++  int sy=pm_trylock(&g_sync_lk); if(sy) pm_unlock(&g_sync_lk);
++  LOG("locks: GPU mappings %s, nvmap %s, syncpoints %s, renderer %s (host thread %u; this one is %u)\n",runs?"free":"HELD",nv?"free":"HELD",sy?"free":"HELD",o?"HELD":"free",o,plat_tid());
++  if(o) plat_log_tid_stack(o,"renderer lock holder"); }
+--- a/runtime/snxvk_glue.c
++++ b/runtime/snxvk_glue.c
+@@ -187,6 +187,7 @@
+ /* GPU page table changes, for caches of what gmmu_translate returns (maxwell3d.c phys_dirty_since): gen moves at the
+    start and end of every change, busy is nonzero while one runs */
+ volatile LONG64 snxvk_gmmu_gen; volatile LONG snxvk_gmmu_busy;
++u32 snxvk_lock_owner(void){ extern u32 snxv_vk_lock_owner(void); return g_snxvk_on? snxv_vk_lock_owner() : 0; }   /* pikmin4-recomp patch: stall_stacks */
+ void snxvk_map_begin(u64 gva, u64 size){ InterlockedIncrement(&snxvk_gmmu_busy); InterlockedIncrement64(&snxvk_gmmu_gen); if(g_snxvk_on && snxv_g_gpu_mapping_begin) snxv_g_gpu_mapping_begin(gva,size,0); }
+ void snxvk_map_end(u64 gva, u64 size){ InterlockedIncrement64(&snxvk_gmmu_gen); InterlockedDecrement(&snxvk_gmmu_busy); if(!g_snxvk_on) return; snxv_gpu_mem_written(gva,size); if(snxv_g_gpu_mapping_end) snxv_g_gpu_mapping_end(); }
+ void snxvk_cpu_map_begin(u64 addr, u64 size){ if(g_snxvk_on && snxv_g_gpu_mapping_begin) snxv_g_gpu_mapping_begin(addr,size,1); }
+@@ -267,6 +268,7 @@
+ void snxvk_kick(void){}
+ void snxvk_channel_close(u32 id){ (void)id; }
+ void snxvk_map_begin(u64 g, u64 s){ (void)g;(void)s; }
++u32 snxvk_lock_owner(void){ return 0; }
+ void snxvk_map_end(u64 g, u64 s){ (void)g;(void)s; }
+ void snxvk_cpu_map_begin(u64 a, u64 s){ (void)a;(void)s; }
+ void snxvk_cpu_map_end(u64 a, u64 s, int c){ (void)a;(void)s;(void)c; }
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -495,7 +495,12 @@
+ void frontend_frame(void){
+   extern u64 gpu_gl_screenshot(const char* path);
+   if(g_shot_req){ g_shot_req=0; char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t); CreateDirectoryA("captures",NULL);
+-    snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond); gpu_gl_screenshot(p); }
++    snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond); gpu_gl_screenshot(p);
++    /* pikmin4-recomp patch: shot_note, each F3 shot named in the log with the modes it ran in, so a screenshot of a
++       glitch finds its place in the log without notes */
++    { extern int g_opt_game_fps, g_opt_async_shaders; const char* lag=getenv("SNX_TEX_LAG"); const char* res=getenv("SNX_GPU_RESIDENT");
++      LOG("screenshot: %s (frame %d, game_fps=%d, gpu_texture_lag=%s, gpu_resident=%s, async_shaders=%d)\n",p,g_frames,g_opt_game_fps,
++          lag&&*lag=='1'?"on":"off",res&&*res=='1'?"on":"off",g_opt_async_shaders); } }
+   if(g_seconds && plat_ns()-g_start>=(u64)g_seconds*1000000000ull){
+     u64 h=gpu_gl_screenshot(g_shot[0]? g_shot : NULL); fprintf(stderr,"\nframes=%d hash=%016llx\n",g_frames,(unsigned long long)h);
+     extern void save_hints(void); save_hints(); { extern void gpu_gl_rec_finish(void); gpu_gl_rec_finish(); } fflush(NULL); { extern volatile int g_exit_logged; g_exit_logged=1; } ExitProcess(0); }
