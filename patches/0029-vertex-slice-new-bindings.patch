@@ -1,0 +1,41 @@
+pikmin4-recomp patch 0029: a new binding of a big vertex buffer copies only the slice its draw reads
+
+- buffer.c vk_buf_get_part: a binding with no cache entry yet takes the slice too (after the same
+  checks for GPU results over it), instead of a whole copy. Pikmin 4 binds its two ~2 MB streaming
+  vertex buffers at a new offset for most draws, each a new entry, so each was copied whole.
+  Standing at the pond at 60 fps: staged bytes 8.48 GB -> 4.70 GB per 600 frames (whole copies of
+  the big buffers: none left); C library time 10.4% -> 8.8% of the renderer thread.
+
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -1873,11 +1873,19 @@
+         u32 i = g_vbi[vb_slot(gva, (u32)len)].idx;
+         if (i) e = &g_vb[i];
+     }
+-    if (!e || !(++e->parts & 15)) return buf_get(gva, len, buf, off, 0);
+-    const u8* host = entry_host(e, gva, len);
+-    if (!host || vk_written_since(host, len, e->wseen) != 1) return buf_get(gva, len, buf, off, 0);
+     VkBuffer tb;
+     u64 to;
++    /* pikmin4-recomp patch: part_new, a binding never seen before takes its slice too. Pikmin 4 binds its two ~2 MB
++       streaming vertex buffers at a new offset for most draws (base + where the draw's data starts, to the end): each
++       was a new entry, so each was copied whole, ~13 MB of copies a frame at the pond */
++    if (!e) {
++        if (gfx_gpu_src(gva, len, &tb, &to, 0) || vk_compute_gpu_src(gva, len, &tb, &to)) return buf_get(gva, len, buf, off, 0);
++        if (g_cs_any) vk_compute_mem_need(gva, len);
++        goto slice;
++    }
++    if (!(++e->parts & 15)) return buf_get(gva, len, buf, off, 0);
++    const u8* host = entry_host(e, gva, len);
++    if (!host || vk_written_since(host, len, e->wseen) != 1) return buf_get(gva, len, buf, off, 0);
+     if (e->cs_adds != vk_compute_adds() || e->gfx_adds != vk_buf_adds()) { /* pending results over it: as buf_get */
+         if (gfx_gpu_src(gva, len, &tb, &to, 0) || vk_compute_gpu_src(gva, len, &tb, &to))
+             return buf_get(gva, len, buf, off, 0);
+@@ -1885,6 +1893,7 @@
+         e->cs_adds = vk_compute_adds();
+         e->gfx_adds = vk_buf_adds();
+     }
++slice:;
+     const u8* src = guest_bytes(gva + lo, hi - lo);
+     if (!src) return buf_get(gva, len, buf, off, 0);
+     u8* p = vk_stage(hi, vk_stage_align(), buf, off);
