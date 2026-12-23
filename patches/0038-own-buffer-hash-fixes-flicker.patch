@@ -1,0 +1,186 @@
+pikmin4-recomp patch 0038: fix one-frame flicker (a character drawn black, a model where another belongs)
+
+buffer.c own_hash: a buffer that stops changing becomes an "own" buffer (a copy in GPU memory), later checked
+against e->hash. After checks that skipped hashing (changing data, patch 0023), e->hash was an older contents'
+hash; when the game's data went back to those contents (data that alternates), the check matched and the own
+buffer kept the newer contents for that frame. Making an own buffer now sets e->hash from the bytes it is made
+from. At the pond: 1-13 wrong frames per ~2,100 before, 0 in 4 runs after; speed unchanged (35-36 fps).
+
+Test switches (off unless set):
+- SNX_BUF_NOCACHE=n: 1 copy every buffer each use, 2 no same-epoch reuse, 4 no own reuse when unwritten,
+  8 no timed or sampled reuse, 16 never make own buffers.
+- SNX_BUF_VERIFY=1: an own buffer reused without a copy is hashed again against guest memory and the hash of
+  what it holds; mismatches are logged with the shortcut that reused it ("bufverify:" lines).
+- SNX_WW_NOSKIP=1: the write tracking scans every query's range (no once-per-epoch skip).
+
+--- a/runtime/snxvk/src/nx/gpu/vk/buffer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/buffer.c
+@@ -21,6 +21,7 @@
+     u64 start, len, hash, shash;
+     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
+     u32 nohash; /* pikmin4-recomp patch: checks in a row that skipped the hash (buf_get) */
++    u64 vhash;  /* pikmin4-recomp patch: buf_verify, the hash of what an own buffer holds */
+     u32 parts;  /* pikmin4-recomp patch: vk_buf_get_part calls */
+     u64 gw;    /* GPU-side write generation at the last check */
+     u64 cs_adds, gfx_adds; /* vk_compute_adds and vk_buf_adds when pending results were last checked for */
+@@ -1228,7 +1229,9 @@
+     }
+     u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, l;
+     u32 seen = __atomic_load_n(&g_ww_epoch, __ATOMIC_RELAXED) + 1;
+-    for (l = lo; l <= hi && g_wleaf_seen[l] == seen; l++) {}
++    static int noskip = -1; /* pikmin4-recomp patch: ww_test, SNX_WW_NOSKIP=1 (tests) scans every query's leaves */
++    if (noskip < 0) noskip = getenv("SNX_WW_NOSKIP") && *getenv("SNX_WW_NOSKIP") == '1';
++    for (l = lo; l <= hi && g_wleaf_seen[l] == seen && !noskip; l++) {}
+     /* the clock moves only when this call marks pages, before a scan here and in ww_take_changed when it takes ranges,
+        so what it marks is newer than every baseline taken before: a query that marks nothing, most of them, leaves
+        it, and it doesn't reach its wrap within a session at thousands of queries a frame */
+@@ -1685,6 +1688,7 @@
+    memory for it is the BAR's window on most GPUs (256 MB, which VMA prefers for host writes), and thousands of own
+    buffers there crowded out the staging rings: one game's rings, made again in the window as they grew after loading,
+    took writes at a twentieth of their speed for minutes (18 to 25 fps against 43) */
++static int g_bv = -1; /* pikmin4-recomp patch: buf_verify */
+ static int make_own(u32 i, const u8* src) {
+     Vb* e = &g_vb[i];
+     u64 len = e->len;
+@@ -1706,6 +1710,8 @@
+         return 0;
+     }
+     memcpy(p, src, len);
++    if (g_bv < 0) g_bv = getenv("SNX_BUF_VERIFY") && *getenv("SNX_BUF_VERIFY") == '1';
++    if (g_bv > 0) e->vhash = vk_hash(src, len); /* pikmin4-recomp patch: buf_verify */
+     if (copy_stats_on()) g_copy_owned += len;
+     vk_render_end(); /* copies happen outside rendering passes */
+     VkBufferCopy r = {so, 0, len};
+@@ -1740,6 +1746,39 @@
+     }
+     return e->host_cpu == ~0ull ? NULL : GP(e->host_cpu);
+ }
++/* pikmin4-recomp patch: buf_verify, SNX_BUF_VERIFY=1 (tests): an own buffer reused without a copy is hashed again
++   against guest memory; a mismatch is logged with the shortcut that reused it */
++static u64 g_bv_found, g_bv_rescan[2];
++static void bv_count(u8* p, u64 n) { g_bv_found++; ww_mark(p, n); }
++static u64 g_bv_bad[6], g_bv_n[6];
++static void buf_verify(int path, Vb* e, u64 gva, u64 len, int w) {
++    if (g_bv < 0) g_bv = getenv("SNX_BUF_VERIFY") && *getenv("SNX_BUF_VERIFY") == '1';
++    if (!g_bv || !e->own) return;
++    const u8* src = guest_bytes(gva, len);
++    g_bv_n[path]++;
++    if (src && vk_hash(src, len) != e->vhash) {
++        /* the write tracking asked again: a write it reports now came in while this was checked; none = a write it
++           never sees */
++        const u8* host = entry_host(e, gva, len);
++        g_bv_found = 0;
++        if (host) {
++            u8* a = (u8*)((uintptr_t)host & ~(uintptr_t)4095);
++            g_wclock++;
++            plat_ww_scan(a, ((u64)(host - a) + len + 4095) & ~4095ull, bv_count);
++        }
++        g_bv_rescan[g_bv_found ? 1 : 0]++;
++        if (g_bv_bad[path]++ < 40)
++            LOG("bufverify: stale own buffer via path %d: %llx+%llx w=%d stable=%u epoch-chk=%u rescan found %llu%s\n",
++                path, (unsigned long long)gva, (unsigned long long)len, w, e->stable, g_vk_epoch - e->chk_epoch,
++                (unsigned long long)g_bv_found, host ? "" : " (no host range)");
++    }
++    if ((g_bv_n[0] + g_bv_n[1] + g_bv_n[2] + g_bv_n[3] + g_bv_n[4] + g_bv_n[5]) % 2000000 == 0)
++        LOG("bufverify: checked %llu/%llu/%llu/%llu/%llu/%llu stale %llu/%llu/%llu/%llu/%llu/%llu\n", g_bv_n[0], g_bv_n[1],
++            g_bv_n[2], g_bv_n[3], g_bv_n[4], g_bv_n[5], g_bv_bad[0], g_bv_bad[1], g_bv_bad[2], g_bv_bad[3], g_bv_bad[4],
++            g_bv_bad[5]);
++    if ((g_bv_n[0] + g_bv_n[1] + g_bv_n[2] + g_bv_n[3] + g_bv_n[4] + g_bv_n[5]) % 2000000 == 0)
++        LOG("bufverify: rescans found no write %llu, a write %llu\n", g_bv_rescan[0], g_bv_rescan[1]);
++}
+ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict) {
+     int pending;
+     u32 i = 0;
+@@ -1765,38 +1804,48 @@
+         }
+     }
+     /* valid: the data is where draws can read it this frame */
+-    int valid = e && e->buf && (e->own || e->frame == vk_submit_number());
++    static int nocache = -1; /* pikmin4-recomp patch: buf_test, SNX_BUF_NOCACHE=1 (tests) copies every buffer each use */
++    if (nocache < 0) nocache = getenv("SNX_BUF_NOCACHE") ? atoi(getenv("SNX_BUF_NOCACHE")) : 0;
++    /* 1: every shortcut off; 2: the same-epoch reuse off; 4: an own buffer's reuse when unwritten off; 8: the
++       without-tracking timed and sampled reuses off */
++    int valid = !(nocache & 1) && e && e->buf && (e->own || e->frame == vk_submit_number());
++    if (valid && (nocache & 2) && e->epoch == g_vk_epoch) e->epoch = g_vk_epoch - 1;
+     if (valid && !gpu_mem_dirty_since(e->gw, gva, len)) {
+         if (e->epoch == g_vk_epoch && (!strict || e->strict_epoch == g_vk_epoch)) {
++            buf_verify(0, e, gva, len, 9);
+             use(i, buf, off);
+             return 1;
+         }
+         /* with write tracking, an own buffer is checked only when its memory was written */
+         int w = e->own ? vk_written_since(entry_host(e, gva, len), len, e->wseen) : -1;
+-        if (w == 0) {
++        if (w == 0 && !(nocache & 4)) {
+             e->epoch = g_vk_epoch;
+             if (strict) e->strict_epoch = g_vk_epoch;
++            buf_verify(1, e, gva, len, w);
+             use(i, buf, off);
+             return 1;
+         }
+         /* without it: own buffers that stayed the same for long are checked every few submits, big ones sampled in
+            between. A CPU write in between shows that many submits late; writes of the GPU front end always show at
+            once (gpu_mem_dirty_since above) */
+-        if (!strict && w < 0 && e->own && e->stable >= 16 && len >= (64u << 10) && g_vk_epoch - e->chk_epoch < 8) {
++        if (!(nocache & 8) && !strict && w < 0 && e->own && e->stable >= 16 && len >= (64u << 10) && g_vk_epoch - e->chk_epoch < 8) {
+             e->epoch = g_vk_epoch;
++            buf_verify(2, e, gva, len, w);
+             use(i, buf, off);
+             return 1;
+         }
+-        if (!strict && w < 0 && e->own && e->stable >= 32 && len < (64u << 10) && g_vk_epoch - e->chk_epoch < 4) {
++        if (!(nocache & 8) && !strict && w < 0 && e->own && e->stable >= 32 && len < (64u << 10) && g_vk_epoch - e->chk_epoch < 4) {
+             e->epoch = g_vk_epoch;
++            buf_verify(3, e, gva, len, w);
+             use(i, buf, off);
+             return 1;
+         }
+-        if (!strict && w < 0 && e->own && e->stable >= 64 && len >= 4096 &&
++        if (!(nocache & 8) && !strict && w < 0 && e->own && e->stable >= 64 && len >= 4096 &&
+             g_vk_epoch - e->chk_epoch < (e->stable >= 256 ? 240u : 64u)) {
+             if (g_vk_epoch - e->schk < 4 || vk_sample_hash(gva, len) == e->shash) {
+                 if (g_vk_epoch - e->schk >= 4) e->schk = g_vk_epoch;
+                 e->epoch = g_vk_epoch;
++                buf_verify(4, e, gva, len, w);
+                 use(i, buf, off);
+                 return 1;
+             }
+@@ -1811,6 +1860,7 @@
+        every 8th time so data that stops changing still gets there. Walking in the field, these hashes and the copy
+        were a third of the renderer thread */
+     u64 h;
++    int real = 0; /* h was hashed from src now (not taken from e->hash) */
+     int hw = e ? vk_written_since(entry_host(e, gva, len), len, e->wseen) : -1;
+     if (hw == 0 && !gpu_mem_dirty_since(e->gw, gva, len)) {
+         h = e->hash;
+@@ -1820,6 +1870,7 @@
+         h = e->hash ^ 2; /* changed; e->hash keeps the last real one */
+     } else {
+         h = vk_hash(src, len);
++        real = 1;
+         if (e) e->nohash = 0;
+     }
+     if (!e) {
+@@ -1836,6 +1887,7 @@
+         e->stable = 0;
+         drop_own(i);
+     }
++    if (e->own && e->hash == h) buf_verify(5, e, gva, len, hw); /* kept after its check */
+     e->epoch = e->chk_epoch = g_vk_epoch;
+     if (strict) e->strict_epoch = g_vk_epoch;
+     e->gw = gpu_mem_generation();
+@@ -1844,7 +1896,13 @@
+         e->shash = vk_sample_hash(gva, len);
+         e->schk = g_vk_epoch;
+     }
+-    if (!e->own && !(e->stable >= 2 && make_own(i, src))) {
++    if ((nocache & 1) && e->own) drop_own(i); /* pikmin4-recomp patch: buf_test */
++    /* pikmin4-recomp patch: own_hash. An own buffer is checked against e->hash later, so that has to be the hash of
++       what it is made from. After checks that skipped the hash (changing data), e->hash is an older contents'; data
++       that went back to those contents then matched it, and the own buffer kept the newer ones: one frame drawn with
++       the wrong data now and then (a character black, a model where another belongs) */
++    if (!e->own && !real && !(nocache & 17) && e->stable >= 2) e->hash = vk_hash(src, len);
++    if (!e->own && !(!(nocache & 17) && e->stable >= 2 && make_own(i, src))) { /* 16: never made GPU-own */
+         /* changing (or new) data: this frame's staging ring */
+         e->buf = VK_NULL_HANDLE; /* a failed allocation must not leave the old snapshot reusable */
+         u8* p = vk_stage(len, vk_stage_align(), &e->buf, &e->off);
