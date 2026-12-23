@@ -1,0 +1,151 @@
+pikmin4-recomp patch 0043: freezes of up to a second and a startup hang (log writes, condvar wakeups)
+
+plat.c log_async: every log line was written and flushed to the file under one lock by the thread that logged it.
+At log=2 the game's frame thread logs every IPC call (16 MB in 6 minutes), so each frame paid for file writes,
+and a write the disk or a virus scanner held up stopped every thread that logged: frames of 0.5-1.1 s with every
+thread idle in ntdll and logf_ on the frame thread's stack. Lines now go to a 4 MB buffer that a writer thread
+empties every 20 ms; level 0 lines (fatal errors, crashes, shutdown) still go out at once, after what is buffered,
+and a full buffer is written out by the thread that found it full. SNX_LOG_SYNC=1 brings back the old way.
+
+kernel.c cv_order: WaitProcessWideKeyAtomic let go of the mutex before it set the condvar's waiter flag and queued
+the thread. Another thread could take the mutex in user space in that gap, change the state, see no waiter and
+skip SignalProcessWideKey: the wakeup was lost and the waiter slept until its timeout, or for good. One run in
+about 20 stopped making frames at frame 177 with the frame thread asleep on a condvar nobody signalled. The flag
+is now set and the thread queued before the mutex goes, as the console's kernel does. SNX_CV_OLD=1: old order.
+
+Also for tests (with SNX_STALL_PROF=1, 0042): "stallwait:" lines for frame-thread waits of 300 ms or more (SVC,
+arguments, result, and who signalled the condvar key), and "gamestall-busy:" at 250 ms into a frame gap: the game
+threads not blocked in a wait, their last SVC, and where up to 3 of them run.
+
+Surface runs, 6 min, same save, game log=2 as in the owner's ini (frames over 100 ms / over 200 ms after 100 s,
+not counting the harness's screenshots): before 13/3, 7/3, 14/5, 8/5, 10/4; with this patch 4/3, 4/3, 3/3; with
+this patch and SNX_LOG_SYNC=1 10/5, 9/3. What is left is one area load about 118 s in, where the frame thread waits
+for a game loading thread that is busy in recompiled code (no interpreter fallback).
+
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -40,17 +40,46 @@
+ #else
+ static void log_keep(const char* path){ (void)path; }
+ #endif
++/* pikmin4-recomp patch: log_async. Every line was written and flushed to the file under one lock by the thread that
++   logged it, so a write the disk or a virus scanner held up stopped every thread that logged, the game's frame
++   thread included (it logs each IPC call at log=2): frames of up to a second with every thread idle. Lines now go to
++   a 4 MB buffer that a writer thread empties every 20 ms. Level 0 lines (fatal errors, crashes, shutdown) still go
++   out at once, after what is buffered. A full buffer is written out by the thread that found it full.
++   SNX_LOG_SYNC=1 brings back the old way */
++#define LOGQ_SIZE (4u<<20)
++static char* g_logq; static size_t g_logq_n; static PMutex g_logw; static PCond g_logq_cv; static int g_log_async=-1;
++static char* g_logq_out;
++static void log_open_nl(void){
++  if(!g_logf){ char p[1200]; snprintf(p,sizeof p,"%s%s.log",g_exedir,g_exename[0]?g_exename:"switchrecomp"); log_keep(p); g_logf=fopen(p,"w"); }   /* pikmin4-recomp patch: log_keep */
++}
++/* takes g_logw then g_logm: what is buffered goes to the file, with extra after it */
++static void log_write_out(const char* extra, size_t xn){
++  pm_lock(&g_logw); pm_lock(&g_logm);
++  size_t n=g_logq_n; char* q=g_logq; if(n){ char* t=g_logq_out; g_logq_out=g_logq; g_logq=t; g_logq_n=0; }
++  pm_unlock(&g_logm);
++  log_open_nl();
++  if(g_logf){ if(n) fwrite(q,1,n,g_logf); if(xn) fwrite(extra,1,xn,g_logf); if(n || xn) fflush(g_logf); }
++  pm_unlock(&g_logw); }
++static void log_writer(void* a){ (void)a;
++  for(;;){ pm_lock(&g_logm); if(!g_logq_n) pc_wait(&g_logq_cv,&g_logm,20000000); pm_unlock(&g_logm); log_write_out(NULL,0); plat_sleep_ns(20000000); } }
+ void logf_(int lvl, const char* fmt, ...){
+-  if(!g_logm_ok){ pm_init(&g_logm); g_logm_ok=1; }
++  if(!g_logm_ok){ pm_init(&g_logm); pm_init(&g_logw); pc_init(&g_logq_cv); g_logm_ok=1; }
+   char buf[2048]; va_list ap; va_start(ap,fmt); vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+   { FILE* rf=g_log_redirect; if(rf){ fputs(buf,rf); return; } }
+   static u64 t0; u64 now=plat_ns(); if(!t0) t0=now;
+   char tb[24]; snprintf(tb,sizeof tb,"[%7.2f] ",(double)(now-t0)/1e9);
++  char line[2100]; size_t ln=0;
++  { int st=__atomic_load_n(&g_log_async,__ATOMIC_ACQUIRE), exp=-1;
++    if(st<0 && __atomic_compare_exchange_n(&g_log_async,&exp,-2,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
++      const char* e=getenv("SNX_LOG_SYNC"); int on= !(e && *e=='1');
++      if(on){ g_logq=malloc(LOGQ_SIZE); g_logq_out=malloc(LOGQ_SIZE); if(!g_logq || !g_logq_out || plat_thread(log_writer,NULL,1<<16)<0) on=0; }
++      __atomic_store_n(&g_log_async,on,__ATOMIC_RELEASE); } }
+   pm_lock(&g_logm);
+-  if(!g_logf){ char p[1200]; snprintf(p,sizeof p,"%s%s.log",g_exedir,g_exename[0]?g_exename:"switchrecomp"); log_keep(p); g_logf=fopen(p,"w"); }   /* pikmin4-recomp patch: log_keep */
+-  if(g_logf){ static int bol=1; if(bol) fputs(tb,g_logf); fputs(buf,g_logf); size_t L=strlen(buf); bol= L && buf[L-1]=='\n'; fflush(g_logf); }
++  { static int bol=1; if(bol){ size_t k=strlen(tb); memcpy(line,tb,k); ln=k; } size_t L=strlen(buf); memcpy(line+ln,buf,L); ln+=L; bol= L && buf[L-1]=='\n'; }
+   if(lvl<=1 || g_verbose>=2) fputs(buf,stderr);
++  if(g_log_async==1 && lvl>0 && g_logq_n+ln<=LOGQ_SIZE){ memcpy(g_logq+g_logq_n,line,ln); g_logq_n+=ln; pm_unlock(&g_logm); return; }
+   pm_unlock(&g_logm);
++  log_write_out(line,ln);
+ }
+ 
+ volatile int g_exit_logged;   /* the log already says why the process ends (exit_tls_cb) */
+@@ -413,7 +442,9 @@
+   u64 st[24]; int n=plat_thread_stack(t->h,st,24); u32 seen[24]; int ns=0;
+   for(int i=0;i<n;i++){ u32 o=(u32)(st[i]-base); int d=0; for(int j=0;j<ns;j++) if(seen[j]==o) d=1; if(!d){ seen[ns++]=o; sp_add(t->inc,o); } } }
+ static unsigned __stdcall stall_sampler(void* x){ (void)x; extern u32 snxvk_lock_owner(void);
++  static u64 dumped_q; extern void kernel_stall_busy(void);
+   for(;;){ Sleep(2); u64 now=plat_ns(), s=g_stall_since, q=g_queue_ns;
++    if(q && now-q>=250000000ull && dumped_q!=q){ static int nd; dumped_q=q; if(nd<20){ nd++; LOG("gamestall-busy: %llu ms without a frame, game threads not waiting:\n",(unsigned long long)((now-q)/1000000)); kernel_stall_busy(); } }
+     { u32 o=snxvk_lock_owner(); if(o && o!=g_queue_tid) g_sp_gpu_tid=o; }
+     if(s && now-s>=30000000ull){ u32 tid=snxvk_lock_owner(); EnterCriticalSection(&g_sp_cs); sp_sample(&g_spr,tid); LeaveCriticalSection(&g_sp_cs); }
+     if(q && now-q>=60000000ull){ EnterCriticalSection(&g_sp_cs); u32 sv=g_qsvc; const char* w=g_qwhat; int ni=31;
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -228,10 +228,22 @@
+ 
+ static u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout){
+   pm_lock(&g_klock);
++  /* pikmin4-recomp patch: cv_order, the condvar's waiter flag is set and the thread queued before the mutex is let
++     go, as the console's kernel does. Letting go first left a gap where another thread took the mutex in user
++     space, changed the state, saw no waiter flag and skipped SignalProcessWideKey: the wakeup was lost and the
++     waiter slept until its timeout, or for good (the game stopped at its first frames). SNX_CV_OLD=1: old order */
++  static int cv_old=-1; if(cv_old<0){ const char* e=getenv("SNX_CV_OLD"); cv_old= e && *e=='1'; }
++  if(cv_old){
+   unlock_nl(maddr);
+   if(timeout==0){ pm_unlock(&g_klock); return R_TIMEOUT; }
+   t->wait_kind=3; t->wait_key=key; t->wait_addr=maddr; t->wait_tag=tag; t->woken=0; wl_add(t);
+   __atomic_store_n(U32(key),1,__ATOMIC_SEQ_CST);
++  } else {
++  if(timeout==0){ unlock_nl(maddr); pm_unlock(&g_klock); return R_TIMEOUT; }
++  t->wait_kind=3; t->wait_key=key; t->wait_addr=maddr; t->wait_tag=tag; t->woken=0; wl_add(t);
++  __atomic_store_n(U32(key),1,__ATOMIC_SEQ_CST);
++  unlock_nl(maddr);
++  }
+   int ok=sleep_nl(t,timeout);
+   u32 r;
+   if(!ok){ if(wl_has(t)){ wl_del(t); } t->wait_kind=0; r=R_TIMEOUT;
+@@ -698,6 +710,10 @@
+   /* pikmin4-recomp patch: stall_prof, the SVC the thread that queues frames is in, for the stall sampler */
+   extern volatile u32 g_queue_tid, g_qsvc; extern const char* volatile g_qwhat; int qt= g_queue_tid && plat_tid()==g_queue_tid;
+   if(qt){ const char* w=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) w=o->name; } g_qwhat=w; g_qsvc=0x100|imm; }
++  static volatile u64 qkey, qkey_t0; static int nlong;
++  if(g_queue_tid && imm==0x1D && qkey && a0==qkey && plat_ns()-qkey_t0>300000000ull && nlong<80){ nlong++;
++    LOG("stallwait: tid %u signals key %llx the frame thread has waited on for %llu ms, lr=%llx\n",plat_tid(),(unsigned long long)a0,(unsigned long long)((plat_ns()-qkey_t0)/1000000),(unsigned long long)c->x[30]); }
++  u64 qt0=0; if(qt && (imm==0x1C || imm==0x18 || imm==0x1A || imm==0x21 || imm==0x0B)){ qt0=plat_ns(); if(imm==0x1C){ qkey=a1; qkey_t0=qt0; } }
+   static int wst=-1; if(wst<0){ const char* e=getenv("SNX_WAIT_STATS"); wst= e && *e=='1'; }
+   if(wst && (imm==0x18 || imm==0x1A || imm==0x1C || imm==0x34 || imm==0x21 || imm==0x0B)){
+     const char* what=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) what=o->name; }
+@@ -705,6 +721,11 @@
+   } else
+   swr_svc_(c,imm);
+   if(qt) g_qsvc=0; /* pikmin4-recomp patch: stall_prof */
++  if(qt0){ u64 ms=(plat_ns()-qt0)/1000000; if(imm==0x1C) qkey=0;
++    if(ms>=300 && nlong<80){ nlong++; const char* w=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) w=o->name; }
++      u32 h0= imm==0x18 && a2>=1 && a1>=AS_BASE && a1<AS_SIZE ? gr32(a1) : 0; KObj* ho= h0? h_get(h0) : NULL;
++      LOG("stallwait: frame thread svc %02x %s took %llu ms -> %x (a0=%llx a1=%llx a2=%llx a3=%lld%s%s) lr=%llx\n",imm,w? w:"",(unsigned long long)ms,(u32)c->x[0],
++        (unsigned long long)a0,(unsigned long long)a1,(unsigned long long)a2,(long long)a3,ho? " first handle ":"",ho && ho->name? ho->name:"",(unsigned long long)c->x[30]); } }
+   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
+       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
+       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;
+@@ -876,6 +897,16 @@
+     if(b.state!=MS_FREE && b.state!=MS_INACCESSIBLE && (b.perm&4)){ LOG("    code %llx:",(unsigned long long)hot);
+       for(int i=0;i<256 && hot+i*4<b.addr+b.size;i++) LOG("%s%08x",(i%16==0)?"\n     ":" ",gr32(hot+i*4)); LOG("\n"); } } }
+ 
++/* pikmin4-recomp patch: stall_prof, during a frame gap of 250 ms: the game threads not blocked in a wait, with their
++   last SVC, and where up to 3 of them run */
++void kernel_stall_busy(void){
++  int ns=0;
++  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(!t || t->state!=1 || t->wait_kind!=0) continue;
++    u32 k=t->svc_hist_n; u32 imm= k? t->svc_hist[(k-1)%24].imm : 0; u64 lr= k? t->svc_hist[(k-1)%24].lr : 0;
++    const char* w=""; if(imm==0x21){ KObj* o=h_get((u32)t->svc_hist[(k-1)%24].a[0]); if(o && o->name) w=o->name; }
++    LOG("  thread %llu '%s' prio %d: last svc %02x %s lr=%llx pc=%llx\n",(unsigned long long)t->id,t->name,t->prio,imm,w,(unsigned long long)lr,(unsigned long long)t->cpu.pc); }
++  for(int i=0;i<g_nthreads && ns<3;i++){ KThread* t=g_threads[i]; if(!t || t->state!=1 || t->wait_kind!=0) continue; u32 k=t->svc_hist_n; if(k && t->svc_hist[(k-1)%24].imm==0x0B) continue; sample_thread(t); ns++; } }
++
+ /* threads.txt: per-thread state, used when the screen stops changing */
+ void kernel_dump_threads(void);
+ void kernel_dump_threads_stall(void){ extern void gpu_gl_stall_report(void); gpu_gl_stall_report();
