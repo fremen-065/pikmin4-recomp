@@ -24,7 +24,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
    - Caves: saves resume at base, surface or menu. A cave check needs the maintainer to play there, or a save made inside a cave.
    - Grey triangles and missing body parts that the maintainer reported earlier. These may have had the same cause as the flicker; that hasn't been confirmed.
 
-## Test harness (`tools/test-harness`)
+## Test harness (`scripts/test-harness`)
 
 The game window takes keyboard input from these scripts, so the PC must be free while they run.
 
