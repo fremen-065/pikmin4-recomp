@@ -1,0 +1,51 @@
+pikmin4-recomp patch 0036: frame watch shots once a frame with draw counts; occlusion test switch
+
+- backend_win32.c frame_watch: SNX_WATCH=0 takes one shot a new frame (the window's loop runs
+  more often than frames come, and each shot waits for the GPU: the game fell to ~1 fps).
+- renderer.c frame_watch: each "watch:" line ends with d=<draws since the last shot>.
+- engines.c occ_test (tests only): SNX_OCC_OFF=1 reports made-up samples-passed counts, so the
+  game culls nothing by occlusion; used to rule occlusion queries out of a flicker at the pond.
+
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -497,7 +497,8 @@
+   /* pikmin4-recomp patch: frame_watch, SNX_WATCH=ms (test runs) takes a shot every ms milliseconds (0: every frame) into
+      captures/watch/, numbered by frame; with SNX_SHOT_STEP they're small and their brightness grid is logged */
+   { static int wms=-2; static u64 wlast; if(wms==-2){ const char* e=getenv("SNX_WATCH"); wms= e? atoi(e) : -1; if(wms>=0) CreateDirectoryA("captures",NULL), CreateDirectoryA("captures/watch",NULL); }
+-    if(wms>=0 && g_frames>0){ u64 tn=plat_ns(); if(!wlast || tn-wlast>=(u64)wms*1000000ull){ wlast=tn; char p[MAX_PATH]; snprintf(p,sizeof p,"captures/watch/f%07d",g_frames); gpu_gl_screenshot(p); } } }
++    static int wframe=-1;   /* one shot a new frame at most: the window's loop runs more often than frames come */
++    if(wms>=0 && g_frames>0 && g_frames!=wframe){ u64 tn=plat_ns(); if(!wlast || tn-wlast>=(u64)wms*1000000ull){ wlast=tn; wframe=g_frames; char p[MAX_PATH]; snprintf(p,sizeof p,"captures/watch/f%07d",g_frames); gpu_gl_screenshot(p); } } }
+   if(g_shot_req){ g_shot_req=0; char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t); CreateDirectoryA("captures",NULL);
+     snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond); gpu_gl_screenshot(p);
+     /* pikmin4-recomp patch: shot_note, each F3 shot named in the log with the modes it ran in, so a screenshot of a
+--- a/runtime/snxvk/src/nx/gpu/vk/renderer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+@@ -759,7 +759,9 @@
+         char line[1024];
+         int o = 0;
+         for (int c = 0; c < 144; c++) o += snprintf(line + o, sizeof line - o, "%s%u", c ? " " : "", (u32)(cnt[c] ? sum[c] / cnt[c] : 0));
+-        LOG("watch: %s %s\n", path ? path : "-", line);
++        static u64 draws_then;
++        LOG("watch: %s %s d=%llu\n", path ? path : "-", line, (unsigned long long)(g_draws - draws_then));
++        draws_then = g_draws;
+     }
+     if (path) {
+         char fn[1100];
+--- a/runtime/snxvk/src/nx/gpu/maxwell/engines.c
++++ b/runtime/snxvk/src/nx/gpu/maxwell/engines.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /* SPDX-License-Identifier: GPL-3.0-or-later
+    Copyright 2026 the ScarletNX contributors
+    Ported from Eden (src/video_core/engines/maxwell_3d.cpp, src/video_core/engines/draw_manager.cpp,
+@@ -94,7 +95,9 @@
+         madeup_set(a, 0);
+         return;
+     }
+-    if ((sel == 0x15 || sel == 0x02) && (ch->counter_reset & (1u << sel)) && g_renderer->samples_report &&
++    static int occ_off = -1; /* pikmin4-recomp patch: occ_test, SNX_OCC_OFF=1 (tests) reports made-up counts: nothing culled */
++    if (occ_off < 0) occ_off = getenv("SNX_OCC_OFF") && *getenv("SNX_OCC_OFF") == '1';
++    if (!occ_off && (sel == 0x15 || sel == 0x02) && (ch->counter_reset & (1u << sel)) && g_renderer->samples_report &&
+         g_renderer->samples_report(ch, a, one ? 4 : 16, gpu_ticks())) {
+         madeup_set(a, 0);
+         return;

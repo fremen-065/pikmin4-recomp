@@ -1,0 +1,110 @@
+pikmin4-recomp patch 0037: test switches for the flicker hunt: a per-draw record log, constant buffer cache off
+
+- render.c draw_log (tests only): SNX_DRAW_LOG=file writes one record a draw: the present it belongs
+  to, channel, color/depth target addresses, shader hashes, vertex count and instances, the vertex and
+  fragment stages' first three constant buffers (address and a hash of their guest bytes) and the
+  fragment program's first six textures (surface address and handle). Addresses and hashes only.
+- renderer.c: the present counter the records use; "watch:" lines end with p=<present shown>.
+- render.c cb_test (tests only): SNX_CB_NOCACHE=1 copies every draw's constant buffers (no reuse).
+
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -1096,6 +1096,9 @@
+     } c[5][18];
+     u64 a = ch->cbind[stage][i];
+     int pending;
++    static int nocache = -1; /* pikmin4-recomp patch: cb_test, SNX_CB_NOCACHE=1 (tests) copies every draw's constants */
++    if (nocache < 0) nocache = getenv("SNX_CB_NOCACHE") && *getenv("SNX_CB_NOCACHE") == '1';
++    if (nocache) c[stage][i].a = 0;
+     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
+        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
+     if (a && c[stage][i].a == a && c[stage][i].epoch == g_vk_epoch && c[stage][i].frame == vk_submit_number() &&
+@@ -2371,6 +2374,60 @@
+     *vmax = (u64)b;
+     return 1;
+ }
++/* pikmin4-recomp patch: draw_log, SNX_DRAW_LOG=file (tests) writes a record for each draw: the present it belongs to,
++   its channel, targets, shaders, size and the vertex and fragment stages' first constant buffers (addresses and a hash
++   of their guest bytes), to compare a frame that flickers with its neighbours. Addresses and hashes only */
++u32 g_watch_present;
++typedef struct {
++    u32 present, ch, count, instances;
++    u64 rt0, zt, vs, fs;
++    u64 cba[2][3], cbh[2][3];
++    u64 tex[6];    /* the fragment program's first textures (surface address, 0 if none or not resolved) */
++    u32 thandle[6];
++} DrawRec;
++static FILE* g_drawlog;
++static int g_drawlog_on = -1;
++static void draw_log(GpuChannel* ch, Surf* rt0, Surf* zt, VkSh* vs, VkSh* fs, u32 count, u32 instances,
++                     const TexRes* fres) {
++    if (g_drawlog_on < 0) {
++        const char* e = getenv("SNX_DRAW_LOG");
++        g_drawlog = e && *e ? fopen(e, "wb") : NULL;
++        g_drawlog_on = g_drawlog != NULL;
++    }
++    if (!g_drawlog_on) return;
++    DrawRec d;
++    memset(&d, 0, sizeof d);
++    d.present = g_watch_present;
++    d.ch = ch->id;
++    d.count = count;
++    d.instances = instances;
++    d.rt0 = rt0 ? rt0->gva : 0;
++    d.zt = zt ? zt->gva : 0;
++    d.vs = vs ? vs->hash : 0;
++    d.fs = fs ? fs->hash : 0;
++    for (int st = 0; st < 2; st++)
++        for (int i = 0; i < 3; i++) {
++            int stage = st ? 4 : 0;
++            u64 a = ch->cbind[stage][i];
++            u32 sz = ch->cbind_size[stage][i];
++            if (sz > 1024) sz = 1024;
++            d.cba[st][i] = a;
++            if (a && sz) {
++                u8 b[1024];
++                gmem_read(a, b, sz);
++                u64 h = 1469598103934665603ull;
++                for (u32 k = 0; k < sz; k++) h = (h ^ b[k]) * 1099511628211ull;
++                d.cbh[st][i] = h;
++            }
++        }
++    if (fs && fres)
++        for (int i = 0; i < 6 && i < fs->si.ntex && i < SH_MAXTEX; i++)
++            if (fres[i].have) {
++                d.tex[i] = fres[i].t ? fres[i].t->gva : 0;
++                d.thandle[i] = fres[i].handle;
++            }
++    fwrite(&d, sizeof d, 1, g_drawlog);
++}
+ void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
+                     u32 instances) {
+     vk_fmap_draw();
+@@ -3054,6 +3111,7 @@
+                                          topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !gs && !tes && !tcs, key,
+                                          (indexed ? icount : count) * (instances ? instances : 1), &vp_unjittered, &vp);
+     }
++    draw_log(ch, n ? rt[0] : NULL, zt, vs, fs, indexed ? icount : count, instances, fres); /* pikmin4-recomp patch: draw_log */
+     pred_begin(cb, ch->render_pred);
+     if (indexed) {
+         rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+--- a/runtime/snxvk/src/nx/gpu/vk/renderer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+@@ -599,6 +599,7 @@
+    no image to draw to) is still submitted, with the per-present bookkeeping, so frames don't pile up */
+ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
+                                u32 transform) {
++    { extern u32 g_watch_present; g_watch_present++; } /* pikmin4-recomp patch: draw_log */
+     memset(g_ph, 0, sizeof g_ph);
+     memset(g_bk, 0, sizeof g_bk);
+     u64 ph0 = plat_ns();
+@@ -760,7 +761,8 @@
+         int o = 0;
+         for (int c = 0; c < 144; c++) o += snprintf(line + o, sizeof line - o, "%s%u", c ? " " : "", (u32)(cnt[c] ? sum[c] / cnt[c] : 0));
+         static u64 draws_then;
+-        LOG("watch: %s %s d=%llu\n", path ? path : "-", line, (unsigned long long)(g_draws - draws_then));
++        extern u32 g_watch_present; /* pikmin4-recomp patch: draw_log, the present the shot shows */
++        LOG("watch: %s %s d=%llu p=%u\n", path ? path : "-", line, (unsigned long long)(g_draws - draws_then), g_watch_present);
+         draws_then = g_draws;
+     }
+     if (path) {
