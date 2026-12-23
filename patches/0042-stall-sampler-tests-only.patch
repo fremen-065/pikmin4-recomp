@@ -1,0 +1,159 @@
+pikmin4-recomp patch 0042: stall sampler for hitches (tests only, off unless SNX_STALL_PROF=1)
+
+plat.c stall_prof, svc_vi.c, kernel.c, memory.c: with SNX_STALL_PROF=1 a thread samples every 2 ms
+- while a finished frame waits more than 30 ms to be shown: the thread holding vk_lock; logged as "stallprof:"
+  when the wait passed 200 ms;
+- while the game has queued no frame for more than 60 ms: the thread that queues frames, with the SVC it is in
+  (and for SendSyncRequest the session's name), the renderer thread and the present thread; logged as
+  "gamestall:", "gamestall-renderer:" and "gamestall-present:" when the gap passed 200 ms.
+Each line has the leaf (exe offset or DLL) and the return addresses on the stack, ranked. Also, outside the
+switch, an image whose memory took the driver 20 ms or more is logged with its memory type and heap use (first 60).
+With the switch off the only cost is one compare per SVC.
+
+--- a/runtime/plat.c
++++ b/runtime/plat.c
+@@ -386,6 +386,64 @@
+   char full[MAX_PATH]; DWORD k=GetModuleFileNameA(hm,full,sizeof full); if(!k) return 0;
+   const char* b=full; for(DWORD i=0;i<k;i++) if(full[i]=='\\' || full[i]=='/') b=full+i+1;
+   snprintf(name,n,"%s",hm==GetModuleHandleA(NULL)? "runtime" : b); *off=a-(u64)(uintptr_t)hm; return 1; }
++/* pikmin4-recomp patch: stall_prof, SNX_STALL_PROF=1 (tests), for finding what a hitch waits for. Every 2 ms it
++   samples (a) while a present waits more than 30 ms for its frame's fences or the renderer's lock: the thread holding
++   that lock; (b) while the game has queued no frame for more than 60 ms: the thread that queues them. A sample is
++   where the thread is (this program's offset, or the DLL it is in) and the return addresses into this program found
++   on its stack. A wait over 200 ms logs the most common of them ("stallprof:" for (a), "gamestall:" for (b)) */
++volatile u64 g_stall_since, g_queue_ns; volatile u32 g_queue_tid, g_qsvc; const char* volatile g_qwhat;
++static const char* g_sp_names[32]; static int g_sp_nnames;
++static CRITICAL_SECTION g_sp_cs; static int g_sp_on=-1;
++#define SPN 2048
++typedef struct { u32 key, n; } SpEnt;
++typedef struct { SpEnt leaf[SPN], inc[SPN], svc[SPN]; u32 samples, none; HANDLE h; u32 htid; } SpTab;
++static SpTab g_spr, g_spg, g_spgr, g_sppr; static u32 g_sp_gpu_tid, g_sp_present_tid; /* g_spgr: the renderer thread during a game gap */
++static char g_sp_mods[16][32]; static int g_sp_nmods;
++static void sp_add(SpEnt* a, u32 key){ u32 k=(key*2654435761u)>>21; for(int i=0;i<SPN;i++){ u32 j=(k+i)&(SPN-1); if(!a[j].n || a[j].key==key){ a[j].key=key; a[j].n++; return; } } }
++static void sp_sample(SpTab* t, u32 tid){
++  u64 base=(u64)(uintptr_t)GetModuleHandleA(NULL);
++  t->samples++; if(!tid){ t->none++; return; }
++  if(tid!=t->htid){ if(t->h) CloseHandle(t->h); t->h=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,tid); t->htid=tid; }
++  u64 pc=0; if(!t->h || !plat_thread_pc(t->h,&pc)) return;
++  char nm[64]; u64 off=0; u32 key;
++  if(pc>=base && pc<base+0x10000000ull) key=(u32)(pc-base);
++  else { int m=15; if(plat_addr_module(pc,nm,sizeof nm,&off)){ for(m=0;m<g_sp_nmods;m++) if(!strcmp(g_sp_mods[m],nm)) break;
++           if(m==g_sp_nmods){ if(m<15){ snprintf(g_sp_mods[m],32,"%s",nm); g_sp_nmods++; } else m=15; } } key=0xF0000000u|(u32)m; }
++  sp_add(t->leaf,key);
++  u64 st[24]; int n=plat_thread_stack(t->h,st,24); u32 seen[24]; int ns=0;
++  for(int i=0;i<n;i++){ u32 o=(u32)(st[i]-base); int d=0; for(int j=0;j<ns;j++) if(seen[j]==o) d=1; if(!d){ seen[ns++]=o; sp_add(t->inc,o); } } }
++static unsigned __stdcall stall_sampler(void* x){ (void)x; extern u32 snxvk_lock_owner(void);
++  for(;;){ Sleep(2); u64 now=plat_ns(), s=g_stall_since, q=g_queue_ns;
++    { u32 o=snxvk_lock_owner(); if(o && o!=g_queue_tid) g_sp_gpu_tid=o; }
++    if(s && now-s>=30000000ull){ u32 tid=snxvk_lock_owner(); EnterCriticalSection(&g_sp_cs); sp_sample(&g_spr,tid); LeaveCriticalSection(&g_sp_cs); }
++    if(q && now-q>=60000000ull){ EnterCriticalSection(&g_sp_cs); u32 sv=g_qsvc; const char* w=g_qwhat; int ni=31;
++      if(w){ for(ni=0;ni<g_sp_nnames;ni++) if(g_sp_names[ni]==w) break; if(ni==g_sp_nnames){ if(ni<31){ g_sp_names[ni]=w; g_sp_nnames++; } else ni=31; } }
++      sp_add(g_spg.svc, sv? (sv&0xFF)<<8 | (w? (u32)ni : 0xFF) : 0xFFFF); sp_sample(&g_spg,g_queue_tid); sp_sample(&g_spgr,g_sp_gpu_tid); sp_sample(&g_sppr,g_sp_present_tid); LeaveCriticalSection(&g_sp_cs); } }
++  return 0; }
++int plat_stall_prof_on(void){ if(g_sp_on<0){ const char* e=getenv("SNX_STALL_PROF"); g_sp_on= e && *e=='1';
++    if(g_sp_on){ InitializeCriticalSection(&g_sp_cs); uintptr_t t=_beginthreadex(NULL,0,stall_sampler,NULL,0,NULL); if(t){ SetThreadPriority((HANDLE)t,THREAD_PRIORITY_HIGHEST); CloseHandle((HANDLE)t); } } }
++  return g_sp_on; }
++static void sp_top(SpEnt* a, char* out, int cap, u32 tot){ int o=0; out[0]=0;
++  for(int r=0;r<10;r++){ int b=-1; for(int j=0;j<SPN;j++) if(a[j].n && !(a[j].n&0x80000000u) && (b<0 || a[j].n>a[b].n)) b=j; if(b<0) break;
++    u32 k=a[b].key; if((k&0xF0000000u)==0xF0000000u) o+=snprintf(out+o,cap-o," %s:%u%%",(int)(k&15)<g_sp_nmods? g_sp_mods[k&15] : "?",a[b].n*100/(tot?tot:1));
++    else o+=snprintf(out+o,cap-o," +%x:%u%%",k,a[b].n*100/(tot?tot:1)); a[b].n|=0x80000000u; if(o>=cap-40) break; } }
++static void sp_log(SpTab* t, const char* what, const char* head){ char a[700], b[700]; u32 got=t->samples-t->none; sp_top(t->leaf,a,sizeof a,got); sp_top(t->inc,b,sizeof b,got);
++  LOG("%s: %s, %u samples, %u with no thread; at:%s; on stack:%s\n",what,head,t->samples,t->none,a,b); }
++static void sp_clear(SpTab* t){ memset(t->leaf,0,sizeof t->leaf); memset(t->inc,0,sizeof t->inc); memset(t->svc,0,sizeof t->svc); t->samples=t->none=0; }
++static void sp_svcs(SpTab* t, char* out, int cap){ int o=0; out[0]=0; u32 tot=t->samples? t->samples : 1;
++  for(int r=0;r<6;r++){ int b=-1; for(int j=0;j<SPN;j++) if(t->svc[j].n && !(t->svc[j].n&0x80000000u) && (b<0 || t->svc[j].n>t->svc[b].n)) b=j; if(b<0) break;
++    u32 k=t->svc[b].key; if(k==0xFFFF) o+=snprintf(out+o,cap-o," running:%u%%",t->svc[b].n*100/tot);
++    else o+=snprintf(out+o,cap-o," svc%02x%s%s:%u%%",k>>8,(k&0xFF)!=0xFF? "/" : "",(k&0xFF)!=0xFF && (int)(k&0xFF)<g_sp_nnames && g_sp_names[k&0xFF]? g_sp_names[k&0xFF] : "",t->svc[b].n*100/tot);
++    t->svc[b].n|=0x80000000u; if(o>=cap-48) break; } }
++void plat_stall_report(u64 fence_ms, u64 show_ms){
++  if(g_sp_on<=0) return; g_sp_present_tid=GetCurrentThreadId(); EnterCriticalSection(&g_sp_cs);
++  if(fence_ms+show_ms>200 && g_spr.samples){ char h[96]; snprintf(h,sizeof h,"%llu ms (fence %llu, show %llu)",(unsigned long long)(fence_ms+show_ms),(unsigned long long)fence_ms,(unsigned long long)show_ms); sp_log(&g_spr,"stallprof",h); }
++  sp_clear(&g_spr); LeaveCriticalSection(&g_sp_cs); }
++/* the game queued a frame: a gap since the last one over 200 ms logs what its thread did meanwhile */
++void plat_stall_queued(void){
++  if(g_sp_on<=0) return; u64 now=plat_ns(), q=g_queue_ns; EnterCriticalSection(&g_sp_cs);
++  if(q && now-q>200000000ull && g_spg.samples){ char h[400], sv[300]; sp_svcs(&g_spg,sv,sizeof sv); snprintf(h,sizeof h,"%llu ms without a frame, in:%s",(unsigned long long)((now-q)/1000000),sv); sp_log(&g_spg,"gamestall",h); sp_log(&g_spgr,"gamestall-renderer",h); sp_log(&g_sppr,"gamestall-present",h); }
++  sp_clear(&g_spg); sp_clear(&g_spgr); sp_clear(&g_sppr); g_queue_tid=GetCurrentThreadId(); g_queue_ns=now; LeaveCriticalSection(&g_sp_cs); }
+ /* text input for the on-screen keyboard (swkbd), drawn like the SwitchRecomp tool's dialogs (dark panel over the
+    dimmed game, Hind font, cyan buttons). typing uses the PC keyboard, any layout. Enter = OK, Esc = keep the
+    default text. returns the length in UTF-16 units, -1 = keep the default */
+@@ -688,5 +746,6 @@
+ void plat_log_tid_stack(u32 tid, const char* what){ (void)tid; (void)what; }
+ 
+ int plat_addr_module(u64 a, char* name, int n, u64* off){ (void)a; (void)name; (void)n; (void)off; return 0; }
++volatile u64 g_stall_since; volatile u32 g_queue_tid, g_qsvc; const char* volatile g_qwhat; int plat_stall_prof_on(void){ return 0; } void plat_stall_report(u64 a, u64 b){ (void)a; (void)b; } void plat_stall_queued(void){} /* pikmin4-recomp patch: stall_prof */
+ int plat_text_input(const u16* def, u16* out, int max){ (void)def; (void)out; (void)max; return -1; }
+ #endif
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -695,12 +695,16 @@
+ void swr_svc(CPU* c, u32 imm){
+   u64 a0=c->x[0],a1=c->x[1],a2=c->x[2];
+   u64 a3=c->x[3];
++  /* pikmin4-recomp patch: stall_prof, the SVC the thread that queues frames is in, for the stall sampler */
++  extern volatile u32 g_queue_tid, g_qsvc; extern const char* volatile g_qwhat; int qt= g_queue_tid && plat_tid()==g_queue_tid;
++  if(qt){ const char* w=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) w=o->name; } g_qwhat=w; g_qsvc=0x100|imm; }
+   static int wst=-1; if(wst<0){ const char* e=getenv("SNX_WAIT_STATS"); wst= e && *e=='1'; }
+   if(wst && (imm==0x18 || imm==0x1A || imm==0x1C || imm==0x34 || imm==0x21 || imm==0x0B)){
+     const char* what=NULL; if(imm==0x21){ KObj* o=h_get((u32)a0); if(o) what=o->name; }
+     u64 rq= imm==0x0B && (i64)a0>0 ? a0 : 0; u64 t0=plat_ns(); swr_svc_(c,imm); wstat_note(kthread_cur(),imm,c->x[30],what,plat_ns()-t0,rq);
+   } else
+   swr_svc_(c,imm);
++  if(qt) g_qsvc=0; /* pikmin4-recomp patch: stall_prof */
+   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
+       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
+       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;
+--- a/runtime/svc_vi.c
++++ b/runtime/svc_vi.c
+@@ -58,6 +58,8 @@
+   for(;;){
+     pm_lock(&g_pq_lock); while(g_pq_slot<0) pc_wait(&g_pq_cv,&g_pq_lock,-1);
+     int slot=g_pq_slot; u32 nf=g_pq_nf, id[4], val[4]; memcpy(id,g_pq_id,sizeof id); memcpy(val,g_pq_val,sizeof val); pm_unlock(&g_pq_lock);
++    extern volatile u64 g_stall_since; extern int plat_stall_prof_on(void); extern void plat_stall_report(u64,u64); /* pikmin4-recomp patch: stall_prof */
++    int sprof=plat_stall_prof_on(); u64 sp0=plat_ns(); if(sprof) g_stall_since=sp0;
+     /* pikmin4-recomp patch: vi_fence_wait, wait for the frame's fences for up to 3 s (SNX_VI_FENCE_MS, tests) instead
+        of 100 ms. When the renderer stalled for longer (loading, about 0.3-1.5 s), the frame was shown before it had been
+        drawn to the end: the last HUD draws, the top-left clock, were missing for that frame */
+@@ -65,7 +67,9 @@
+     for(u32 i=0;i<nf;i++) if(id[i]!=0xFFFFFFFFu && !syncpt_wait(id[i],val[i],100000000)){
+       static int nlate; u64 t0=plat_ns(); int ok= fence_ns>100000000 && syncpt_wait(id[i],val[i],fence_ns-100000000);
+       if(nlate<40){ nlate++; LOG("vi: frame fence late, %s after %llu ms more\n", ok? "came" : "never came", (unsigned long long)((plat_ns()-t0)/1000000)); } }
++    u64 sp1=plat_ns();
+     present_finish(slot);
++    if(sprof){ u64 sp2=plat_ns(); g_stall_since=0; plat_stall_report((sp1-sp0)/1000000,(sp2-sp1)/1000000); }
+     pm_lock(&g_pq_lock); g_pq_slot=-1; pc_broadcast(&g_pq_cv); pm_unlock(&g_pq_lock); } }
+ 
+ static int binder_transact(u32 id, u32 code, PR* in, PW* out){
+@@ -110,6 +114,7 @@
+       pw_flat(out,fence,0x24); pw_u32(out,0); return 0; }
+     case 7: { /* QUEUE_BUFFER */
+       i32 slot=(i32)pr_u32(in);
++      { extern int plat_stall_prof_on(void); extern void plat_stall_queued(void); if(plat_stall_prof_on()) plat_stall_queued(); } /* pikmin4-recomp patch: stall_prof */
+       /* wait on the frame's fence if the GPU isn't done with it yet */
+       u32 len=pr_u32(in); pr_u32(in); u8* qi=in->d+in->pos;
+       u32 nf=0, fid[4], fval[4];
+--- a/runtime/snxvk/src/nx/gpu/vk/memory.c
++++ b/runtime/snxvk/src/nx/gpu/vk/memory.c
+@@ -141,7 +141,22 @@
+                   (unsigned long long)(req.memoryRequirements.size >> 20), (unsigned long long)(g_vk.alloc_cap >> 20));
+     }
+     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    u64 t0 = plat_ns(); /* pikmin4-recomp patch: stall_prof, slow image memory with the heap's use and budget */
+     *res = vmaCreateImage(g_vk.vma, ii, &aci, img, mem, NULL);
++    u64 ms = (plat_ns() - t0) / 1000000;
++    if (ms >= 20 && *mem) {
++        static int n;
++        VmaAllocationInfo ai;
++        const VkPhysicalDeviceMemoryProperties* mp;
++        VmaBudget b[VK_MAX_MEMORY_HEAPS];
++        vmaGetAllocationInfo(g_vk.vma, *mem, &ai);
++        vmaGetMemoryProperties(g_vk.vma, &mp);
++        vmaGetHeapBudgets(g_vk.vma, b);
++        u32 h = mp->memoryTypes[ai.memoryType].heapIndex;
++        if (n < 60) { n++; LOG("vulkan: image %ux%u %llu KB took %llu ms (type %u flags %x heap %u use %llu/%llu MB)\n", ii->extent.width, ii->extent.height,
++            (unsigned long long)(ai.size >> 10), (unsigned long long)ms, ai.memoryType, mp->memoryTypes[ai.memoryType].propertyFlags, h,
++            (unsigned long long)(b[h].usage >> 20), (unsigned long long)(b[h].budget >> 20)); }
++    }
+     return VK_OK(*res);
+ }
+ 

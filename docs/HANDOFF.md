@@ -4,7 +4,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 ## State when paused
 
-- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0040`. `build\Pikmin4.exe` is built from exactly that set.
+- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0042`. `build\Pikmin4.exe` is built from exactly that set.
 - The maintainer's own files: `build\Pikmin4.ini` (a copy is kept as `build\Pikmin4.ini.bak`), `build\Pikmin4_data\save`, `build\vulkan_native\shader_cache`, and his F3 captures in `build\captures` (the Dec 20 15:27–20:40 shots are his). Don't change or delete any of these without his say-so, and never test while he's playing.
 - The maintainer's last choice (Dec 22): **visual bugs first**, then 60 fps. No texture-cache redesign for now.
 
@@ -17,6 +17,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 1. ~~Area-select menu blinks black~~: fixed by patch 0039 (buffers handed out in the order last used). 0 black frames in 3 runs.
 2. ~~HUD clock vanishes for one frame~~: fixed by patch 0040 (the present waited only 100 ms for a frame's fences). It always followed a stall; the stalls (0.3-1.5 s, while the game loads) are still there.
+2a. **Stalls (hitches of 0.2-1 s).** Ranked with the sampler (patch 0042, `SNX_STALL_PROF=1`): (1) the driver making staging memory in play, fixed by 0041 (pool plus 2x256 MB made at startup; driver time in play 233-731 ms down to about 20 ms per run); (2) the game waiting on its own threads while it loads (condvar waits, renderer idle), mostly at the area load about 118 s into the harness run; (3) the game waiting for the GPU or the display queue behind the renderer. Shader pipelines: none in any slow frame, so 0035 adds no stalls with a warm cache. A rare 0.9-1.1 s gap (once in some runs) has every thread idle: the game waits on a guest condvar or an nvdrv wait that nothing signals until a timeout; not found yet. The harness F3 screenshots cost about 120 ms each, so leave frames within 0.3 s of a "screenshot:" line out of hitch counts.
 3. **60 fps at the pond.** Currently about 35–36 fps (the game thread is about 14 ms per frame; see PLAN.md).
 4. **Not reachable by the harness:**
    - Caves: saves resume at base, surface or menu. A cave check needs the maintainer to play there, or a save made inside a cave.
@@ -60,6 +61,9 @@ Build: `.\scripts\build-runtime.ps1 -Python python -Cc C:\WinLibs\mingw64\bin\gc
 | `SNX_WW_NOSKIP=1` | Write tracking scans on every query |
 | `SNX_VI_FENCE_MS=n` | How long a present waits for its frame (default 3000; 100 = old) |
 | `SNX_VI_LOWEST=1` | Old buffer choice (lowest free slot), brings back the menu blink |
+| `SNX_RING_OLD=1` | Old staging-ring rules (no pool, no preallocation) |
+| `SNX_RING_PREALLOC_MB=n` | Size of the 2 staging rings made at startup (default 256, 0 = none) |
+| `SNX_STALL_PROF=1` | Stall sampler: `stallprof:` / `gamestall*:` lines for every hitch over 200 ms |
 
 ## Rules that stay in force
 
