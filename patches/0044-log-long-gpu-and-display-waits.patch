@@ -1,0 +1,55 @@
+pikmin4-recomp patch 0044: log long GPU-driver and display waits
+
+nvdrv.c, svc_vi.c: "stallwait:" lines (first 60 of each) for a syncpoint wait of 300 ms or more (id, threshold,
+value, timed out or came), an nvdrv ioctl of 300 ms or more (command, device, first arguments) and a binder
+transaction of 300 ms or more (code, present queue). Used to find which wait a frame gap sat in.
+
+--- a/runtime/nvdrv.c
++++ b/runtime/nvdrv.c
+@@ -134,7 +134,14 @@
+ void syncpt_incr(u32 id){ pm_lock(&g_sync_lk); syncpt[id&255]++; pc_broadcast(&g_sync_cv); pm_unlock(&g_sync_lk); snxvk_kick();
+   extern void nv_events_check(void); nv_events_check(); }
+ 
+-int syncpt_wait(u32 id, u32 thresh, i64 timeout){
++u32 plat_tid(void); static int syncpt_wait_(u32 id, u32 thresh, i64 timeout);
++int syncpt_wait(u32 id, u32 thresh, i64 timeout){ /* pikmin4-recomp patch: stall_prof, waits of 300 ms or more */
++  if(timeout==0) return syncpt_wait_(id,thresh,0);
++  u64 t0=plat_ns(); int ok=syncpt_wait_(id,thresh,timeout); u64 ms=(plat_ns()-t0)/1000000;
++  if(ms>=300){ static int n; if(n<60){ n++; LOG("stallwait: syncpoint %u wait for %u (now %u, max %u) took %llu ms, %s, timeout %lld ms, tid %u\n",id,thresh,syncpt_read(id),syncpt_max[id&255],
++    (unsigned long long)ms,ok? "came":"timed out",(long long)(timeout/1000000),plat_tid()); } }
++  return ok; }
++static int syncpt_wait_(u32 id, u32 thresh, i64 timeout){
+   pm_lock(&g_sync_lk); u64 end=plat_ns()+(u64)(timeout<0?0:timeout);
+   while((i32)(syncpt[id&255]-thresh)<0){
+     if(timeout==0){ pm_unlock(&g_sync_lk); return 0; }
+@@ -344,7 +351,7 @@
+       if(ia) memcpy(tmp,GP(ia),isz>need? need : isz);
+       if(isz>need) isz=need;
+       if(nb>need) nb=(u32)need;
+-      NvFile* f=&nvf[fd]; u32 r=0;
++      NvFile* f=&nvf[fd]; u32 r=0; u64 io_t0=plat_ns(); /* pikmin4-recomp patch: stall_prof */
+       { static u32 seen[256]; static int nseen; int k; for(k=0;k<nseen;k++) if(seen[k]==(cmd^((u32)f->dev<<28))) break;
+         if(k==nseen && nseen<256){ seen[nseen++]=cmd^((u32)f->dev<<28); LOG("nvdrv: ioctl %08x (disp %d, ipc %u, in %llu out %llu extra %llu)\n",cmd,f->dev,c->cmd,(unsigned long long)is,(unsigned long long)os,(unsigned long long)es); } }
+       switch(f->dev){
+@@ -357,6 +364,8 @@
+         case DEV_VIC: r=host1x_ioctl(1,cmd,tmp,(u32)(isz>nb?isz:nb)); break;
+         default: WARN("nvdrv: ioctl %x to unknown device\n",cmd); break;
+       }
++      { u64 ms=(plat_ns()-io_t0)/1000000; static int n; if(ms>=300 && n<60){ n++; u32 w0=0,w1=0,w2=0; memcpy(&w0,tmp,4); memcpy(&w1,tmp+4,4); memcpy(&w2,tmp+8,4); /* pikmin4-recomp patch: stall_prof */
++          LOG("stallwait: nvdrv ioctl %08x (dev %d) took %llu ms -> %u, args %x %x %x, tid %u\n",cmd,f->dev,(unsigned long long)ms,r,w0,w1,w2,plat_tid()); } }
+       if(oa) memcpy(GP(oa),tmp,osz>need? need : osz);
+       if(tmp!=stk) free(tmp);
+       out32(c,r); return 0; }
+--- a/runtime/svc_vi.c
++++ b/runtime/svc_vi.c
+@@ -147,7 +147,9 @@
+       PR in; in.d=GP(ia); u32 hdr[4]; memcpy(hdr,in.d,16); in.d+=hdr[1]; in.size=hdr[0]; in.pos=0;
+       pr_skip_token(&in);
+       PW* out=calloc(1,sizeof(PW));
+-      binder_transact(id,code,&in,out);
++      u64 bt0=plat_ns(); binder_transact(id,code,&in,out);
++      { u64 ms=(plat_ns()-bt0)/1000000; static int n; if(ms>=300 && n<60){ n++; extern u32 plat_tid(void); /* pikmin4-recomp patch: stall_prof */
++          LOG("stallwait: binder transaction %u took %llu ms, present queue %d, tid %u\n",code,(unsigned long long)ms,g_pq_slot,plat_tid()); } }
+       pw_out(out,oa,os); free(out); return 0; }
+     case 1: return 0;
+     case 2: out_copy_h(c,h_new(&g_bufavail_ev->o)); return 0;
