@@ -23,7 +23,17 @@ $talk = if ($env:DRIVE_TALK) { [int]$env:DRIVE_TALK } else { 40 }
 for ($i=0; $i -lt $talk; $i++) { Key 0x20; Start-Sleep -Milliseconds 600 }
 "walk from $([int]((Get-Date)-$t0).TotalSeconds) s"
 $n = 0
-if ($env:DRIVE_STILL) { $shot=0; while (((Get-Date)-$t0).TotalSeconds -lt $Total -and -not $p.HasExited) { Start-Sleep 5; if (-not $shot -and ((Get-Date)-$t0).TotalSeconds -gt $Total-20) { $shot=1; Key 0x72 } } }
+if ($env:DRIVE_STILL) { $shot=0; # DRIVE_THROW=1: squad test, throw Pikmin (A = Space) around while walking, whistle them back (B = Z), F3 each lap
+if ($env:DRIVE_THROW) { while (((Get-Date)-$t0).TotalSeconds -lt $Total -and -not $p.HasExited) {
+  Hold 0x57 1.5; for ($k=0; $k -lt 6; $k++) { Key 0x20 }; Hold 0x41 1; for ($k=0; $k -lt 4; $k++) { Key 0x20 }
+  Hold 0x5A 1.2; Hold 0x53 1.5; for ($k=0; $k -lt 6; $k++) { Key 0x20 }; Hold 0x44 1; Hold 0x5A 1.2
+  $n++; Key 0x72 } }
+while (((Get-Date)-$t0).TotalSeconds -lt $Total -and -not $p.HasExited) { Start-Sleep 5; if (-not $shot -and ((Get-Date)-$t0).TotalSeconds -gt $Total-20) { $shot=1; Key 0x72 } } }
+# DRIVE_THROW=1: squad test, throw Pikmin (A = Space) around while walking, whistle them back (B = Z), F3 each lap
+if ($env:DRIVE_THROW) { while (((Get-Date)-$t0).TotalSeconds -lt $Total -and -not $p.HasExited) {
+  Hold 0x57 1.5; for ($k=0; $k -lt 6; $k++) { Key 0x20 }; Hold 0x41 1; for ($k=0; $k -lt 4; $k++) { Key 0x20 }
+  Hold 0x5A 1.2; Hold 0x53 1.5; for ($k=0; $k -lt 6; $k++) { Key 0x20 }; Hold 0x44 1; Hold 0x5A 1.2
+  $n++; Key 0x72 } }
 while (((Get-Date)-$t0).TotalSeconds -lt $Total -and -not $p.HasExited) {
   Hold 0x57 3.5; Hold 0x41 2; Down 0x4A; Hold 0x57 3; Up 0x4A; Hold 0x53 3; Hold 0x44 2; Down 0x4C; Hold 0x57 2.5; Up 0x4C
   $n++; if ($n % 1 -eq 0) { Key 0x72 }
