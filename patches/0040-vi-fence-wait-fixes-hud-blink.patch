@@ -1,0 +1,28 @@
+pikmin4-recomp patch 0040: top-left HUD clock missing for one frame after a hitch
+
+svc_vi.c vi_fence_wait: the present thread waited at most 100 ms for a frame's fences, then showed it anyway.
+When the renderer stalled for longer (about 0.3-1.5 s, while the game loads), the frame was shown before it had
+been drawn to the end, and the last HUD draws (the top-left clock) were missing from it. It now waits up to 3 s,
+and logs "vi: frame fence late" (first 40) when it waited past 100 ms. Before: the clock vanished 3 times in 5
+runs, each right after a stall. After: none in 3 runs, while the log shows about 40 late fences per run, all of
+which came.
+
+Test switch: SNX_VI_FENCE_MS=n sets the wait (100 brings back the old one).
+
+--- a/runtime/svc_vi.c
++++ b/runtime/svc_vi.c
+@@ -58,7 +58,13 @@
+   for(;;){
+     pm_lock(&g_pq_lock); while(g_pq_slot<0) pc_wait(&g_pq_cv,&g_pq_lock,-1);
+     int slot=g_pq_slot; u32 nf=g_pq_nf, id[4], val[4]; memcpy(id,g_pq_id,sizeof id); memcpy(val,g_pq_val,sizeof val); pm_unlock(&g_pq_lock);
+-    for(u32 i=0;i<nf;i++) if(id[i]!=0xFFFFFFFFu) syncpt_wait(id[i],val[i],100000000);
++    /* pikmin4-recomp patch: vi_fence_wait, wait for the frame's fences for up to 3 s (SNX_VI_FENCE_MS, tests) instead
++       of 100 ms. When the renderer stalled for longer (loading, about 0.3-1.5 s), the frame was shown before it had been
++       drawn to the end: the last HUD draws, the top-left clock, were missing for that frame */
++    static i64 fence_ns=-1; if(fence_ns<0){ const char* e=getenv("SNX_VI_FENCE_MS"); fence_ns=(e && *e? atoll(e) : 3000)*1000000; }
++    for(u32 i=0;i<nf;i++) if(id[i]!=0xFFFFFFFFu && !syncpt_wait(id[i],val[i],100000000)){
++      static int nlate; u64 t0=plat_ns(); int ok= fence_ns>100000000 && syncpt_wait(id[i],val[i],fence_ns-100000000);
++      if(nlate<40){ nlate++; LOG("vi: frame fence late, %s after %llu ms more\n", ok? "came" : "never came", (unsigned long long)((plat_ns()-t0)/1000000)); } }
+     present_finish(slot);
+     pm_lock(&g_pq_lock); g_pq_slot=-1; pc_broadcast(&g_pq_cv); pm_unlock(&g_pq_lock); } }
+ 
