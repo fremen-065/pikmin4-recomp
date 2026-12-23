@@ -1,0 +1,38 @@
+pikmin4-recomp patch 0039: area-select menu blinking black for one frame
+
+svc_vi.c vi_fifo: DEQUEUE_BUFFER handed out the lowest free buffer slot. With present_async, a light frame (the
+area-select menu at 60 fps) was often shown before the game asked for its next buffer, so the game got the buffer
+it had just used again instead of the other one, and that frame came out black (per-draw logs: every black frame
+was the second of two frames drawn into the same buffer). Buffers are now handed out in the order they were last
+used, as the console's buffer queue does. Menu at 60 fps: 3 black frames in 19 s before, none in 3 runs after.
+
+Test switch: SNX_VI_LOWEST=1 brings back the old choice.
+
+--- a/runtime/svc_vi.c
++++ b/runtime/svc_vi.c
+@@ -7,6 +7,7 @@
+ typedef struct { int used; u32 afmt; u32 nvmap_id; u32 w, h, stride, fmt, layout, bhl, pitch, offset; u64 size; u8 raw[0x16C]; u32 rawsize; int queued; } Slot;
+ 
+ static Slot slots[64];
++static u64 g_slot_seq[64], g_seq; /* pikmin4-recomp patch: vi_fifo, when each slot was last handed out */
+ static KEvent* g_vsync_ev; static KEvent* g_bufavail_ev;
+ static PMutex g_vilock; static int g_connected;
+ static int g_width=1280, g_height=720;
+@@ -88,10 +89,15 @@
+     case 3: { /* DEQUEUE_BUFFER */
+       pm_lock(&g_vilock);
+       int k=-1;
+-      for(;;){ for(int i=0;i<64;i++) if(slots[i].used && !slots[i].queued){ k=i; break; } if(k>=0) break;
++      /* pikmin4-recomp patch: vi_fifo, hand out the free buffer that was used longest ago, as the console's buffer queue
++         does, instead of the lowest free slot. When a light frame (the area-select menu at 60 fps) had already been
++         shown, the game got the same buffer twice in a row, and that frame came out black on screen.
++         SNX_VI_LOWEST=1 (tests) brings back the old choice */
++      static int lowest=-1; if(lowest<0){ const char* e=getenv("SNX_VI_LOWEST"); lowest= e && *e=='1'; }
++      for(;;){ for(int i=0;i<64;i++) if(slots[i].used && !slots[i].queued && (k<0 || (!lowest && g_slot_seq[i]<g_slot_seq[k]))){ k=i; if(lowest) break; } if(k>=0) break;
+         pc_wait(&g_free_cv,&g_vilock,16000000); /* we release on present */
+         for(int i=0;i<64;i++) slots[i].queued=0; }
+-      slots[k].queued=1;
++      slots[k].queued=1; g_slot_seq[k]=++g_seq; /* pikmin4-recomp patch: vi_fifo */
+       pm_unlock(&g_vilock);
+       pw_u32(out,(u32)k); pw_u32(out,1);
+       u32 fence[9]; memset(fence,0,sizeof fence); fence[1]=0xFFFFFFFFu; for(int i=1;i<4;i++) fence[1+i*2]=0xFFFFFFFFu;

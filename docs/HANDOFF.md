@@ -4,7 +4,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 ## State when paused
 
-- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0038`. `build\Pikmin4.exe` is built from exactly that set.
+- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0039`. `build\Pikmin4.exe` is built from exactly that set.
 - The maintainer's own files: `build\Pikmin4.ini` (a copy is kept as `build\Pikmin4.ini.bak`), `build\Pikmin4_data\save`, `build\vulkan_native\shader_cache`, and his F3 captures in `build\captures` (the Dec 20 15:27–20:40 shots are his). Don't change or delete any of these without his say-so, and never test while he's playing.
 - The maintainer's last choice (Dec 22): **visual bugs first**, then 60 fps. No texture-cache redesign for now.
 
@@ -15,9 +15,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 ## Open items, in order
 
-1. **Area-select menu blinks black.** On the "Sun-Speckled Terrace" area-select menu, a single full-black frame appears about every 5.6 s (16 of 5,931 frames). The frames before and after are identical, and the draws per present go from about 27 to 31 on the black frame.
-   - Reproduce: load the save copy in `build\run27\save-copy` at 60 fps. The walk stops on that menu.
-   - Not yet done: comparing with `gpu_texture_lag=0` / `gpu_resident=0`, and a per-draw log (`SNX_DRAW_LOG`) of the black frame. Both runs ended early (see harness notes).
+1. ~~Area-select menu blinks black~~: fixed by patch 0039 (buffers handed out in the order last used). 0 black frames in 3 runs.
 2. **HUD clock vanishes for one frame.** The top-left clock disappears for a single frame: 3 times in about 15,000 frames, on the surface. One case followed a 1.17 s stall in a checker run, so it may be the game's own reaction to a hitch. Check it in runs without the checker first.
 3. **60 fps at the pond.** Currently about 35–36 fps (the game thread is about 14 ms per frame; see PLAN.md).
 4. **Not reachable by the harness:**
@@ -60,6 +58,7 @@ Build: `.\scripts\build-runtime.ps1 -Python python -Cc C:\WinLibs\mingw64\bin\gc
 | `SNX_BUF_NOCACHE=n` | Bits: 1 copy every buffer, 2 no same-epoch reuse, 4 no unwritten-own reuse, 8 no timed reuse, 16 no own buffers |
 | `SNX_BUF_VERIFY=1` | Logs stale own-buffer reuses (slow) |
 | `SNX_WW_NOSKIP=1` | Write tracking scans on every query |
+| `SNX_VI_LOWEST=1` | Old buffer choice (lowest free slot), brings back the menu blink |
 
 ## Rules that stay in force
 
