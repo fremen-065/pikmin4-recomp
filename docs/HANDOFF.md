@@ -4,7 +4,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 ## State when paused
 
-- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0044`. `build\Pikmin4.exe` is built from exactly that set.
+- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0046`. `build\Pikmin4.exe` is built from exactly that set.
 - The maintainer's own files: `build\Pikmin4.ini` (a copy is kept as `build\Pikmin4.ini.bak`), `build\Pikmin4_data\save`, `build\vulkan_native\shader_cache`, and his F3 captures in `build\captures` (the Dec 20 15:27–20:40 shots are his). Don't change or delete any of these without his say-so, and never test while he's playing.
 - The maintainer's last choice (Dec 22): **visual bugs first**, then 60 fps. No texture-cache redesign for now.
 
@@ -74,3 +74,16 @@ Build: `.\scripts\build-runtime.ps1 -Python python -Cc C:\WinLibs\mingw64\bin\gc
 - Keep NOTICE and the startup screen.
 - Don't edit README.md.
 - Pushes to perf-smooth are OK; don't open PRs unless asked.
+
+## 2026-12-24: game crash in Cave 004, F3 frame report, crash report detail
+
+- The maintainer's game crashed (invalid memory access) ~30 s into Cave 004 floor 2. The main game thread loaded a pointer of
+  0x8000000000 from a 192-byte list entry (field +144) in guest function df94c20 and faulted on it. A real Switch would
+  fault on that value too, so something wrote it earlier. Not repeated yet: test runs from his save resume on the
+  surface, and reaching the cave needs manual play.
+- 0045: F3 also writes `captures/<shot>_frame/` (report.txt with every draw, cbufs.txt, PFM thumbnails of every
+  render target). Verified in two runs. A 4x1 RGBA32F target read as 1x1 (likely exposure) holds 1,1,1,1 in a good
+  frame: compare it in a black cutscene / green-glow frame.
+- 0046: crash reports show -64..+512 bytes around each pointer register and the stack, plus the last interpreter
+  entries. The sead heap ring stays empty in this game (UE4, no sead::ExpHeap).
+- PC crash of 12/23 was bugcheck 0x7C (network driver), not the game.
