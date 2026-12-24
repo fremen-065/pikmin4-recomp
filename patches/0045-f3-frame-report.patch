@@ -1,0 +1,412 @@
+pikmin4-recomp patch 0045: shot_report. F3 also saves a report of the next frame (draws, blend/depth state, textures, constant buffers, thumbnails of every render target) into captures/<shot>_frame. SNX_SHOT_REPORT=0 turns it off.
+--- a/runtime/snxvk/src/nx/gpu/vk/render.c
++++ b/runtime/snxvk/src/nx/gpu/vk/render.c
+@@ -101,21 +101,25 @@
+    depth before post-processing and the UI */
+ static int g_fmap_pass, g_fmap_draws;
+ int vk_fmap_on(void);
++int vk_srep_on(void);                        /* pikmin4-recomp patch: shot_report (renderer.c) */
++void vk_srep_printf(const char* fmt, ...);
+ int vk_fmap_on(void) {
+     static int at = -2;
+     if (at == -2) { const char* e = getenv("SNX_FRAME_MAP"); at = e ? atoi(e) : -1; }
+     /* pikmin4-recomp patch: SNX_FRAME_SPAN=k covers presents N to N+k-1 (default 1) */
+     static int span = -1;
+     if (span < 0) { const char* e = getenv("SNX_FRAME_SPAN"); span = e && atoi(e) > 0 ? atoi(e) : 1; }
+-    return at >= 0 && g_vk_present >= (u32)at && g_vk_present < (u32)at + (u32)span;
++    return (at >= 0 && g_vk_present >= (u32)at && g_vk_present < (u32)at + (u32)span) || vk_srep_on();
+ }
++/* pikmin4-recomp patch: shot_report, the frame map's lines go to the F3 report while it is written, else to the log */
++#define FMLOG(...) do { if (vk_srep_on()) vk_srep_printf(__VA_ARGS__); else LOG(__VA_ARGS__); } while (0)
+ /* pikmin4-recomp patch: with SNX_FRAME_DUMP, each pass's targets are saved when the pass ends (renderer.c) */
+ void vk_frame_dump_surf(Surf* s, const char* tag);
+ static Surf* g_fmap_rt[9];
+ static u32 g_fmap_n;
+ static int g_fmap_drawn;
+ static void fmap_end(void) {
+-    if (vk_fmap_on() && g_fmap_pass) LOG("framemap:   pass %d: %d draws\n", g_fmap_pass, g_fmap_draws);
++    if (vk_fmap_on() && g_fmap_pass) FMLOG("framemap:   pass %d: %d draws\n", g_fmap_pass, g_fmap_draws);
+     if (vk_fmap_on() && g_fmap_draws) g_fmap_drawn = 1;
+ }
+ /* a target is saved when a pass that drew to it is followed by one that doesn't use it: once per run of passes */
+@@ -145,14 +149,31 @@
+     g_fmap_rt[8] = zt;
+     g_fmap_n = 9;
+     for (u32 i = 0; i < n; i++)
+-        if (rt[i]) LOG("framemap: pass %d color%u gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, i, (unsigned long long)rt[i]->gva, rt[i]->w, rt[i]->h, rt[i]->sw, rt[i]->sh, rt[i]->fkey);
+-    if (zt) LOG("framemap: pass %d depth  gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, (unsigned long long)zt->gva, zt->w, zt->h, zt->sw, zt->sh, zt->fkey);
++        if (rt[i]) FMLOG("framemap: pass %d color%u gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, i, (unsigned long long)rt[i]->gva, rt[i]->w, rt[i]->h, rt[i]->sw, rt[i]->sh, rt[i]->fkey);
++    if (zt) FMLOG("framemap: pass %d depth  gva=%llx %ux%u (image %ux%u) fmt=%x\n", g_fmap_pass, (unsigned long long)zt->gva, zt->w, zt->h, zt->sw, zt->sh, zt->fkey);
++}
++/* pikmin4-recomp patch: shot_report, the report's frame ends: the last passes' targets are saved too (renderer.c) */
++void vk_fmap_report_end(void);
++void vk_fmap_report_end(void) {
++    fmap_end();
++    fmap_save_left(NULL, NULL, 0);
++    memset(g_fmap_rt, 0, sizeof g_fmap_rt);
++    g_fmap_pass = 0;
++    g_fmap_draws = 0;
++}
++void vk_fmap_report_begin(void);
++void vk_fmap_report_begin(void) {
++    memset(g_fmap_rt, 0, sizeof g_fmap_rt);
++    g_fmap_n = 0;
++    g_fmap_pass = 0;
++    g_fmap_draws = 0;
++    g_fmap_drawn = 0;
+ }
+ void vk_fmap_draw(void);
+ void vk_fmap_draw(void) { if (vk_fmap_on()) g_fmap_draws++; }
+ void vk_fmap_read(u64 gva, u32 w, u32 h, u32 fkey);
+ void vk_fmap_read(u64 gva, u32 w, u32 h, u32 fkey) {
+-    if (vk_fmap_on()) LOG("framemap: pass %d reads %llx %ux%u fmt=%x\n", g_fmap_pass, (unsigned long long)gva, w, h, fkey);
++    if (vk_fmap_on()) FMLOG("framemap: pass %d reads %llx %ux%u fmt=%x\n", g_fmap_pass, (unsigned long long)gva, w, h, fkey);
+ }
+ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u32 fb) {
+     fmap_end();
+@@ -2387,8 +2408,58 @@
+ } DrawRec;
+ static FILE* g_drawlog;
+ static int g_drawlog_on = -1;
++/* pikmin4-recomp patch: shot_report, each draw of the F3 report's frame as a line: its pass, shaders, size, first target
++   with its format, depth test and write, the first target's blend state, the fragment textures (address, size, format)
++   and the fragment stage's constant buffers (address, size, hash); each buffer's contents go to cbufs.txt once per
++   frame and hash, as floats, for exposure and tone mapping values */
++static u64 g_srep_cbseen[512];
++static u32 g_srep_ncbseen, g_srep_draw;
++void vk_srep_cbuf(u64 addr, u32 size, u64 hash, const u8* b);
++static void draw_report(GpuChannel* ch, Surf* rt0, Surf* zt, VkSh* vs, VkSh* fs, u32 count, u32 instances,
++                        const TexRes* fres, const PipeKey* k, const u32* r) {
++    char line[2048];
++    int o = snprintf(line, sizeof line, "draw %u pass %d ch %u: vs %016llx fs %016llx %u x%u", g_srep_draw++, g_fmap_pass,
++                     ch->id, (unsigned long long)(vs ? vs->hash : 0), (unsigned long long)(fs ? fs->hash : 0), count,
++                     instances);
++    if (rt0)
++        o += snprintf(line + o, sizeof line - o, " rt0 %llx %ux%u fmt %x", (unsigned long long)rt0->gva, rt0->w, rt0->h,
++                      rt0->fkey);
++    if (zt)
++        o += snprintf(line + o, sizeof line - o, " z %llx test %u write %u func %x", (unsigned long long)zt->gva,
++                      r[0x4B3] & 1, r[0x4BA] & 1, r[0x4C3]);
++    if (k)
++        o += snprintf(line + o, sizeof line - o, " blend0 %s %u %u op %u / %u %u op %u mask %x", k->blend[0].en ? "on" : "off",
++                      k->blend[0].sc, k->blend[0].dc, k->blend[0].cop, k->blend[0].sa, k->blend[0].da, k->blend[0].aop,
++                      k->blend[0].mask);
++    if (fs && fres)
++        for (int i = 0; i < fs->si.ntex && i < SH_MAXTEX && o < (int)sizeof line - 80; i++)
++            if (fres[i].have && fres[i].t)
++                o += snprintf(line + o, sizeof line - o, " t%d=%llx:%ux%u:%x", i, (unsigned long long)fres[i].t->gva,
++                              fres[i].t->w, fres[i].t->h, fres[i].t->fkey);
++    for (int i = 0; i < 18 && o < (int)sizeof line - 60; i++) {
++        u64 a = ch->cbind[4][i];
++        u32 sz = ch->cbind_size[4][i];
++        if (!a || !sz) continue;
++        if (sz > 4096) sz = 4096;
++        u8 b[4096];
++        gmem_read(a, b, sz);
++        u64 h = 1469598103934665603ull;
++        for (u32 j = 0; j < sz; j++) h = (h ^ b[j]) * 1099511628211ull;
++        o += snprintf(line + o, sizeof line - o, " c%d=%llx/%u#%08x", i, (unsigned long long)a, sz, (u32)h);
++        int seen = 0;
++        for (u32 j = 0; j < g_srep_ncbseen && !seen; j++) seen = g_srep_cbseen[j] == h;
++        if (!seen && g_srep_ncbseen < 512) {
++            g_srep_cbseen[g_srep_ncbseen++] = h;
++            vk_srep_cbuf(a, sz, h, b);
++        }
++    }
++    vk_srep_printf("%s\n", line);
++}
++void vk_draw_report_begin(void);
++void vk_draw_report_begin(void) { g_srep_ncbseen = 0; g_srep_draw = 0; }
+ static void draw_log(GpuChannel* ch, Surf* rt0, Surf* zt, VkSh* vs, VkSh* fs, u32 count, u32 instances,
+-                     const TexRes* fres) {
++                     const TexRes* fres, const PipeKey* k, const u32* r) {
++    if (vk_srep_on()) draw_report(ch, rt0, zt, vs, fs, count, instances, fres, k, r);
+     if (g_drawlog_on < 0) {
+         const char* e = getenv("SNX_DRAW_LOG");
+         g_drawlog = e && *e ? fopen(e, "wb") : NULL;
+@@ -3111,7 +3182,7 @@
+                                          topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !gs && !tes && !tcs, key,
+                                          (indexed ? icount : count) * (instances ? instances : 1), &vp_unjittered, &vp);
+     }
+-    draw_log(ch, n ? rt[0] : NULL, zt, vs, fs, indexed ? icount : count, instances, fres); /* pikmin4-recomp patch: draw_log */
++    draw_log(ch, n ? rt[0] : NULL, zt, vs, fs, indexed ? icount : count, instances, fres, k, r); /* pikmin4-recomp patch: draw_log, shot_report */
+     pred_begin(cb, ch->render_pred);
+     if (indexed) {
+         rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+--- a/runtime/snxvk/src/nx/gpu/vk/renderer.c
++++ b/runtime/snxvk/src/nx/gpu/vk/renderer.c
+@@ -9,6 +9,7 @@
+    thread asking, and shader results landing on whichever thread reads their memory first. Acquiring a swapchain image
+    never waits for the display: with every image still on it or queued for it, that frame isn't shown (counted). */
+ #include <math.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -597,6 +598,9 @@
+ 
+ /* the game queued a buffer for display: show it, letterboxed to the window. A frame that can't be shown (minimized,
+    no image to draw to) is still submitted, with the per-present bookkeeping, so frames don't pile up */
++/* pikmin4-recomp patch: shot_report (below) */
++static int srep_open(void);
++static void srep_end(Surf* shown);
+ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
+                                u32 transform) {
+     { extern u32 g_watch_present; g_watch_present++; } /* pikmin4-recomp patch: draw_log */
+@@ -639,6 +643,7 @@
+         g_last_h = (u32)((u64)src->sh * y1 / src->h) - g_last_y;
+     }
+     PH(2);
++    if (srep_open()) srep_end(src); /* pikmin4-recomp patch: shot_report, the frame is complete */
+     show(src, x1 - x0, y1 - y0, transform, 1);
+     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
+     vk_unlock();
+@@ -826,8 +831,217 @@
+         default: return 0;
+     }
+ }
++/* pikmin4-recomp patch: shot_report. After an F3 screenshot, the next frame is written to captures/<shot>_frame/
++   (local diagnostics, never shared): report.txt with every pass (targets, sizes, formats, what it reads) and every draw
++   (render.c draw_report), cbufs.txt with the fragment constant buffers' floats, and a small thumbnail (.pfm, float RGB,
++   about 240x135) of each target when its passes end, of the last passes' targets and of the frame shown, with each
++   one's minimum, maximum, mean and NaN/Inf counts in report.txt. The thumbnails are copied as the frame goes (every
++   nth row) and read in one wait at its present, so the frame takes a hitch of one GPU wait. SNX_SHOT_REPORT=0 turns
++   it off */
++static char g_srep_dir[700];
++static u32 g_srep_at;          /* the present reported, 0 none */
++static FILE *g_srep_f, *g_srep_cb;
++static u64 g_srep_t0, g_srep_drawn0, g_srep_skipped0;
++typedef struct {
++    char tag[32];
++    u64 gva;
++    u32 w, h, sw, sh, fkey, bpp, tw, th, st;
++    VkFormat f;
++    u64 off;
++    Surf* s;
++    u32 wgen;
++} SrepThumb;
++static SrepThumb g_srep_th[400];
++static u32 g_srep_nth, g_srep_full;
++static VkBuffer g_srep_buf;
++static VmaAllocation g_srep_mem;
++static u8* g_srep_ptr;
++static u64 g_srep_cap, g_srep_used;
++void vk_fmap_report_begin(void), vk_fmap_report_end(void), vk_draw_report_begin(void);
++int vk_srep_on(void);
++static int srep_open(void) { return g_srep_f && vk_srep_on(); }
++int vk_srep_on(void) {
++    u32 at = __atomic_load_n(&g_srep_at, __ATOMIC_ACQUIRE);
++    if (!at || g_vk_present != at) return 0;
++    if (!g_srep_f) {
++        char fn[800];
++        snprintf(fn, sizeof fn, "%s/report.txt", g_srep_dir);
++        g_srep_f = fopen(fn, "w");
++        if (!g_srep_f) {
++            WARN_LIMIT(2, "vulkan: the F3 report %s couldn't be written\n", fn);
++            __atomic_store_n(&g_srep_at, 0, __ATOMIC_RELEASE);
++            return 0;
++        }
++        snprintf(fn, sizeof fn, "%s/cbufs.txt", g_srep_dir);
++        g_srep_cb = fopen(fn, "w");
++        g_srep_t0 = plat_ns();
++        g_srep_drawn0 = g_vk_drawn;
++        g_srep_skipped0 = g_vk_skipped;
++        g_srep_nth = g_srep_full = 0;
++        g_srep_used = 0;
++        vk_fmap_report_begin();
++        vk_draw_report_begin();
++        fprintf(g_srep_f, "F3 report of present %u. Formats: fmt is the guest's render target format (| 10000 depth), "
++                          "thumbnails are Vulkan formats. Blend factors and ops are Vulkan's numbers\n", at);
++    }
++    return 1;
++}
++void vk_srep_printf(const char* fmt, ...);
++void vk_srep_printf(const char* fmt, ...) {
++    if (!g_srep_f) return;
++    va_list a;
++    va_start(a, fmt);
++    vfprintf(g_srep_f, fmt, a);
++    va_end(a);
++}
++void vk_srep_cbuf(u64 addr, u32 size, u64 hash, const u8* b);
++void vk_srep_cbuf(u64 addr, u32 size, u64 hash, const u8* b) {
++    if (!g_srep_cb) return;
++    fprintf(g_srep_cb, "cbuf %llx size %u #%08x:", (unsigned long long)addr, size, (u32)hash);
++    for (u32 i = 0; i + 4 <= size; i += 4) {
++        float v;
++        memcpy(&v, b + i, 4);
++        fprintf(g_srep_cb, "%s%g", i % 64 ? " " : "\n  ", v);
++    }
++    fprintf(g_srep_cb, "\n");
++}
++/* F3 (backend): the next frame is reported into path_frame/ */
++void vk_shot_report_arm(const char* path);
++void vk_shot_report_arm(const char* path) {
++    vk_lock();
++    if (!g_srep_f) { /* the folder is made by the caller */
++        snprintf(g_srep_dir, sizeof g_srep_dir, "%s_frame", path);
++        __atomic_store_n(&g_srep_at, g_vk_present + 1 ? g_vk_present + 1 : 1, __ATOMIC_RELEASE);
++    }
++    vk_unlock();
++}
++/* a target's thumbnail: every st-th row copied now, every st-th texel of them taken at the present */
++static void srep_thumb(Surf* s, const char* tag) {
++    if (!s || !s->img || s->type == VK_IMAGE_VIEW_TYPE_3D) return;
++    for (u32 i = 0; i < g_srep_nth; i++)
++        if (g_srep_th[i].s == s && g_srep_th[i].wgen == s->wgen && strcmp(tag, "shown")) return;
++    float t[4];
++    u8 zero[16] = {0};
++    int bpp = dump_texel(s->f.vk, zero, t);
++    u32 sw = s->sw, sh = s->sh;
++    if (!bpp || !sw || !sh) {
++        vk_srep_printf("thumb %s %llx %ux%u format %d: not saved (format)\n", tag, (unsigned long long)s->gva, sw, sh,
++                       (int)s->f.vk);
++        return;
++    }
++    if (g_srep_nth >= sizeof g_srep_th / sizeof g_srep_th[0]) { g_srep_full++; return; }
++    u32 st = (sw + 239) / 240, st2 = (sh + 134) / 135;
++    if (st2 > st) st = st2;
++    if (!st) st = 1;
++    u32 tw = sw / st ? sw / st : 1, th = sh / st ? sh / st : 1;
++    if (th > 270) th = 270;
++    u64 row = ((u64)sw * (u32)bpp + 15) & ~15ull, need = row * th;
++    if (!g_srep_buf) {
++        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++                                  .size = 192ull << 20,
++                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
++        if (bci.size > g_vk.alloc_cap) bci.size = g_vk.alloc_cap;
++        VmaAllocationCreateInfo aci = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
++                                       .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
++        VmaAllocationInfo info;
++        if (!VK_OK(vmaCreateBuffer(g_vk.vma, &bci, &aci, &g_srep_buf, &g_srep_mem, &info))) {
++            g_srep_buf = VK_NULL_HANDLE;
++            g_srep_full++;
++            return;
++        }
++        g_srep_ptr = info.pMappedData;
++        g_srep_cap = bci.size;
++    }
++    if (g_srep_used + need > g_srep_cap) { g_srep_full++; return; }
++    VkBufferImageCopy reg[270];
++    for (u32 y = 0; y < th; y++)
++        reg[y] = (VkBufferImageCopy){.bufferOffset = g_srep_used + row * y,
++                                     .imageSubresource = {s->f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                                     .imageOffset = {0, (i32)(y * st), 0},
++                                     .imageExtent = {sw, 1, 1}};
++    vk_render_end();
++    VkCommandBuffer cb = vk_cmd();
++    vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++    rec_CmdCopyImageToBuffer(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_srep_buf, th, reg);
++    SrepThumb* e = &g_srep_th[g_srep_nth++];
++    snprintf(e->tag, sizeof e->tag, "%s", tag);
++    e->gva = s->gva; e->w = s->w; e->h = s->h; e->sw = sw; e->sh = sh; e->fkey = s->fkey; e->bpp = (u32)bpp;
++    e->tw = tw; e->th = th; e->st = st; e->f = s->f.vk; e->off = g_srep_used; e->s = s; e->wgen = s->wgen;
++    g_srep_used += need;
++}
++/* the reported frame is complete (before its present): the last targets and the shown frame are copied, then all
++   thumbnails are read in one wait and written */
++static void srep_end(Surf* shown) {
++    vk_fmap_report_end();
++    if (shown) srep_thumb(shown, "shown");
++    u64 tw0 = plat_ns();
++    if (g_srep_nth) {
++        vk_render_end();
++        VkCommandBuffer cb = vk_cmd();
++        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                               .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++                               .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                               .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
++                               .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
++        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
++        rec_CmdPipelineBarrier2(cb, &di);
++        vk_finish();
++        vmaInvalidateAllocation(g_vk.vma, g_srep_mem, 0, VK_WHOLE_SIZE);
++    }
++    u64 tw1 = plat_ns();
++    for (u32 i = 0; i < g_srep_nth; i++) {
++        SrepThumb* e = &g_srep_th[i];
++        u64 row = ((u64)e->sw * e->bpp + 15) & ~15ull;
++        double mn[4] = {1e30, 1e30, 1e30, 1e30}, mx[4] = {-1e30, -1e30, -1e30, -1e30}, sum[4] = {0};
++        u32 nan = 0, inf = 0;
++        char fn[800];
++        snprintf(fn, sizeof fn, "%s/%s.pfm", g_srep_dir, e->tag);
++        FILE* f = fopen(fn, "wb");
++        if (f) fprintf(f, "PF\n%u %u\n-1.0\n", e->tw, e->th);
++        float t[4];
++        for (u32 y = e->th; y-- > 0;) /* PFM rows go bottom to top */
++            for (u32 x = 0; x < e->tw; x++) {
++                dump_texel(e->f, g_srep_ptr + e->off + row * y + (u64)x * e->st * e->bpp, t);
++                for (int k = 0; k < 4; k++) {
++                    if (t[k] != t[k]) { nan++; continue; }
++                    if (t[k] > 6e4f || t[k] < -6e4f) inf++;
++                    if (t[k] < mn[k]) mn[k] = t[k];
++                    if (t[k] > mx[k]) mx[k] = t[k];
++                    sum[k] += t[k];
++                }
++                if (f) fwrite(t, 4, 3, f);
++            }
++        if (f) fclose(f);
++        double n = (double)e->tw * e->th;
++        fprintf(g_srep_f, "thumb %s %llx %ux%u (image %ux%u) fmt %x vk %d: min %g %g %g %g max %g %g %g %g mean %g %g %g %g nan %u huge %u\n",
++                e->tag, (unsigned long long)e->gva, e->w, e->h, e->sw, e->sh, e->fkey, (int)e->f, mn[0], mn[1], mn[2], mn[3],
++                mx[0], mx[1], mx[2], mx[3], sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, nan, inf);
++        if (e->sw * e->sh <= 64)
++            for (u32 y = 0; y < e->th; y++)
++                for (u32 x = 0; x < e->tw; x++) {
++                    dump_texel(e->f, g_srep_ptr + e->off + row * y + (u64)x * e->bpp, t);
++                    fprintf(g_srep_f, "thumb %s texel %u,%u = %g %g %g %g\n", e->tag, x, y, t[0], t[1], t[2], t[3]);
++                }
++    }
++    u64 t1 = plat_ns();
++    fprintf(g_srep_f, "end: %llu draws, %llu skipped; %u thumbnails (%u not saved: list or buffer full); %.1f ms GPU wait, "
++                      "%.1f ms writing\n",
++            (unsigned long long)(g_vk_drawn - g_srep_drawn0), (unsigned long long)(g_vk_skipped - g_srep_skipped0),
++            g_srep_nth, g_srep_full, (tw1 - tw0) / 1e6, (t1 - tw1) / 1e6);
++    fclose(g_srep_f);
++    if (g_srep_cb) fclose(g_srep_cb);
++    g_srep_f = g_srep_cb = NULL;
++    if (g_srep_buf) vk_defer_buffer(g_srep_buf, g_srep_mem);
++    g_srep_buf = VK_NULL_HANDLE;
++    g_srep_cap = 0;
++    LOG("shotreport: %s: %llu draws, %u thumbnails, frame took %.0f ms more\n", g_srep_dir,
++        (unsigned long long)(g_vk_drawn - g_srep_drawn0), g_srep_nth, (t1 - g_srep_t0) / 1e6);
++    __atomic_store_n(&g_srep_at, 0, __ATOMIC_RELEASE);
++}
+ void vk_frame_dump_surf(Surf* s, const char* tag);
+ void vk_frame_dump_surf(Surf* s, const char* tag) {
++    if (vk_srep_on()) { srep_thumb(s, tag); return; } /* pikmin4-recomp patch: shot_report */
+     static const char* dir = (const char*)1;
+     if (dir == (const char*)1) dir = getenv("SNX_FRAME_DUMP");
+     if (!dir || !s || !s->img || s->type == VK_IMAGE_VIEW_TYPE_3D) return;
+--- a/runtime/snxvk_glue.c
++++ b/runtime/snxvk_glue.c
+@@ -222,6 +222,8 @@
+       if(st_n==600){ LOG("vulkan_native: per frame: game work %.2f ms, deadline wait %.2f ms, present call %.2f ms\n",st_gap/6e8,st_wait/6e8,st_pres/6e8); st_n=st_wait=st_pres=st_gap=0; } }
+     last_out=t1; last_in=t1; } }
+ u64 snxvk_screenshot(const char* path){ return g_snxvk_on && snxv_vk_renderer.screenshot? snxv_vk_renderer.screenshot(path) : 0; }
++/* pikmin4-recomp patch: shot_report, the frame after an F3 shot is written to path_frame/ (renderer.c) */
++void snxvk_shot_report(const char* path){ extern void snxv_vk_shot_report_arm(const char*); if(g_snxvk_on) snxv_vk_shot_report_arm(path); }
+ void snxvk_tick(int tick){   /* frontend loop, 60 Hz */
+   if(!g_snxvk_on) return;
+   if(tick%300==0 && snxv_vk_renderer.save) snxv_vk_renderer.save(0); }   /* it writes after a quiet stretch */
+@@ -275,6 +277,7 @@
+ void snxvk_present(u64 a, u32 w, u32 h, u32 p, u32 l, u32 b, u32 f){ (void)a;(void)w;(void)h;(void)p;(void)l;(void)b;(void)f; }
+ int snxvk_pacing(void){ return 0; }
+ u64 snxvk_screenshot(const char* p){ (void)p; return 0; }
++void snxvk_shot_report(const char* p){ (void)p; }
+ void snxvk_tick(int t){ (void)t; }
+ void snxvk_exit(void){}
+ int g_vk_trace;
+--- a/runtime/backend_win32.c
++++ b/runtime/backend_win32.c
+@@ -501,6 +501,9 @@
+     if(wms>=0 && g_frames>0 && g_frames!=wframe){ u64 tn=plat_ns(); if(!wlast || tn-wlast>=(u64)wms*1000000ull){ wlast=tn; wframe=g_frames; char p[MAX_PATH]; snprintf(p,sizeof p,"captures/watch/f%07d",g_frames); gpu_gl_screenshot(p); } } }
+   if(g_shot_req){ g_shot_req=0; char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t); CreateDirectoryA("captures",NULL);
+     snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond); gpu_gl_screenshot(p);
++    /* pikmin4-recomp patch: shot_report, the next frame's passes, draws and target thumbnails into p_frame/ (local
++       diagnostics); SNX_SHOT_REPORT=0 turns it off */
++    { const char* e=getenv("SNX_SHOT_REPORT"); if(!(e && *e=='0')){ extern void snxvk_shot_report(const char*); char d[MAX_PATH+8]; snprintf(d,sizeof d,"%s_frame",p); CreateDirectoryA(d,NULL); snxvk_shot_report(p); } }
+     /* pikmin4-recomp patch: shot_note, each F3 shot named in the log with the modes it ran in, so a screenshot of a
+        glitch finds its place in the log without notes */
+     { extern int g_opt_game_fps, g_opt_async_shaders; const char* lag=getenv("SNX_TEX_LAG"); const char* res=getenv("SNX_GPU_RESIDENT");

@@ -1,0 +1,76 @@
+pikmin4-recomp patch 0046: crash_detail. The crash report also shows -64..+512 bytes around each pointer register and the stack, the last sead heap calls near those addresses and the faulting one, and the last functions entered through the interpreter. SNX_CRASH_DETAIL=0 turns the memory part off.
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -581,6 +581,8 @@
+ #define HL_MAX 32
+ static struct { u64 a; GuestFn f; } g_hl[HL_MAX]; static int g_nhl;
+ static PMutex g_hl_m; static volatile u64 g_hl_owner; static int g_hl_depth;
++typedef struct { u64 fn, a1, a2, ret, ns; u32 tid; } HeapRec;   /* pikmin4-recomp patch: crash_detail */
++static HeapRec g_heap_ring[1024]; static u32 g_heap_ring_n;
+ 
+ static void hle_heap_locked(CPU* RESTRICT c, u64 entry){
+   GuestFn f=NULL; for(int i=0;i<g_nhl;i++) if(g_hl[i].a==entry){ f=g_hl[i].f; break; }
+@@ -588,7 +590,10 @@
+   u64 me=(u64)(uintptr_t)c;   /* one CPU struct per guest thread */
+   if(__atomic_load_n(&g_hl_owner,__ATOMIC_ACQUIRE)==me) g_hl_depth++;
+   else { pm_lock(&g_hl_m); __atomic_store_n(&g_hl_owner,me,__ATOMIC_RELEASE); g_hl_depth=1; }
+-  f(c,entry);
++  { u64 a1=c->x[1], a2=c->x[2];
++    f(c,entry);
++    /* pikmin4-recomp patch: crash_detail, the last heap calls for the crash report (under the heap lock) */
++    { HeapRec* r=&g_heap_ring[g_heap_ring_n++&1023]; r->fn=entry; r->a1=a1; r->a2=a2; r->ret=c->x[0]; r->ns=plat_ns(); KThread* t=kthread_cur(); r->tid=t? (u32)t->id : 0; } }
+   if(--g_hl_depth==0){ __atomic_store_n(&g_hl_owner,0,__ATOMIC_RELEASE); pm_unlock(&g_hl_m); } }
+ 
+ static int heap_fn_wanted(const char* nm){
+@@ -657,6 +662,26 @@
+     u64 v=gr64(a); if(v>=0x10000 && v<AS_SIZE-64 && !(v&7)){ MemBlock vb; mem_query(v,&vb); if(vb.state!=MS_FREE && vb.state!=MS_INACCESSIBLE){
+       { char sl[1200]; int n=0; for(int e=0;e<8;e++){ const char* s=gsym(gr64(v+e*8)); if(s[0]) n+=snprintf(sl+n,sizeof sl-n," [%d]%s",e,s); if(n>1000) break; } if(n) WARN("    vtable:%s\n",sl); }
+       WARN("    -> %llx: %llx %llx %llx %llx %llx %llx %llx %llx\n",(unsigned long long)v,(unsigned long long)gr64(v),(unsigned long long)gr64(v+8),(unsigned long long)gr64(v+16),(unsigned long long)gr64(v+24),(unsigned long long)gr64(v+32),(unsigned long long)gr64(v+40),(unsigned long long)gr64(v+48),(unsigned long long)gr64(v+56)); } } }
++  /* pikmin4-recomp patch: crash_detail. a wider look than the 32 bytes above: -64..+512 around every pointer register
++     (a list entry, its neighbours, the object behind it), the stack frame, and the last heap calls near those
++     addresses and the faulting one. SNX_CRASH_DETAIL=0 turns it off */
++  { const char* e_=getenv("SNX_CRASH_DETAIL"); if(!e_ || strcmp(e_,"0")){
++    extern u64 g_crash_ga; u64 seen[40]; int ns=0;
++    for(int r=0;r<32;r++){ u64 a= r==31? c->x[31] : c->x[r]; if(a<0x10000 || a>=AS_SIZE || (a&3)) continue; a&=~7ull;
++      int dup=0; for(int j=0;j<ns;j++) if(a>=seen[j]-64 && a<seen[j]+448) dup=1; if(dup) continue;
++      u64 lo=a-64, hi=a+512; MemBlock b; mem_query(a,&b); if(b.state==MS_FREE || b.state==MS_INACCESSIBLE) continue;
++      if(lo<b.addr) lo=b.addr; if(hi>b.addr+b.size) hi=b.addr+b.size; seen[ns++]=a;
++      WARN("  around x%d %llx (block %llx+%llx state %d):\n",r,(unsigned long long)a,(unsigned long long)b.addr,(unsigned long long)b.size,(int)b.state);
++      for(u64 p=lo;p<hi;p+=32){ char line[200]; int n=snprintf(line,sizeof line,"    %c%llx:",p==a?'>':' ',(unsigned long long)p);
++        for(u64 q=p;q<p+32 && q<hi;q+=8) n+=snprintf(line+n,sizeof line-n," %016llx",(unsigned long long)gr64(q));
++        WARN("%s\n",line); } }
++    u32 hn=g_heap_ring_n; int shown=0;
++    WARN("  heap calls near the registers or the faulting address %llx (of the last %u):\n",(unsigned long long)g_crash_ga,hn<1024?hn:1024);
++    for(u32 k=hn>1024? hn-1024 : 0; k<hn; k++){ HeapRec* h=&g_heap_ring[k&1023]; u64 p= h->ret>0x10000? h->ret : h->a1; int near_=0;
++      for(int j=0;j<ns;j++) if(p+0x10000>seen[j] && p<seen[j]+0x10000) near_=1;
++      if(g_crash_ga && p+0x10000>g_crash_ga && p<g_crash_ga+0x10000) near_=1;
++      if(!near_ && k+16<hn) continue; if(shown++>200) break;
++      WARN("    %.3f s thread %u %s(%llx, %llx) -> %llx%s\n",h->ns/1e9,h->tid,gsym(h->fn)[0]? gsym(h->fn) : "?",(unsigned long long)h->a1,(unsigned long long)h->a2,(unsigned long long)h->ret,near_?"  <- near":""); } } }
+   WARN("  last SVCs (num args -> result out1, called from):\n");
+   for(u32 kn_=g_svc_ring_n, k=kn_>40? kn_-40 : 0; k<kn_; k++){ SvcRec* r=&g_svc_ring[k&63];
+     WARN("    %02x %llx %llx %llx %llx -> %x %llx  lr=%llx\n",r->imm,(unsigned long long)r->a[0],(unsigned long long)r->a[1],(unsigned long long)r->a[2],(unsigned long long)r->a[3],r->res,(unsigned long long)r->o1,(unsigned long long)r->lr); }
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -40,7 +40,11 @@
+   u32 h=(u32)((pc*0x9E3779B97F4A7C15ull)>>32)&(g_hset_cap-1);
+   while(g_hset[h]){ if(g_hset[h]==pc) return 0; h=(h+1)&(g_hset_cap-1); }
+   g_hset[h]=pc; g_hset_n++; return 1; }
++/* pikmin4-recomp patch: crash_detail, the last functions entered through the interpreter, for the crash report */
++typedef struct { u64 pc, ns; u32 tid; } IRec; static IRec g_iring[64]; static u32 g_iring_n;
++u64 g_crash_ga;
+ static void rt_note_hint(u64 pc){
++  { u32 k=__atomic_fetch_add(&g_iring_n,1,__ATOMIC_RELAXED); IRec* r=&g_iring[k&63]; KThread* t=kthread_cur(); r->pc=pc; r->ns=plat_ns(); r->tid=t? (u32)t->id : 0; }
+   pm_lock(&g_hint_lock);
+   int found=!hset_add(pc);
+   if(!found){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints); } g_hints[g_nhints++]=pc; g_hints_dirty=1;
+@@ -165,7 +169,10 @@
+   if(g_mod){ /* closest recompiled fn below host pc */
+     u64 best=0, ga2=0; for(u32 i=0;i<g_mod->nentries;i++){ u64 f=(u64)(size_t)g_mod->entry_fn[i]; if(f<=(u64)(size_t)host_pc && f>best){ best=f; ga2=g_mod->entry_addr[i]; } }
+     if(best && (u64)(size_t)host_pc-best<0x100000) logf_(0,"  inside the recompiled code of game function %llx (+%llx on the host)\n",(unsigned long long)ga2,(unsigned long long)((u64)(size_t)host_pc-best)); }
++  g_crash_ga=ga;
+   if(t){ logf_(0,"  thread %llu (%s)\n",(unsigned long long)t->id,t->name); kernel_dump_regs(&t->cpu); }
++  { u32 n=g_iring_n; logf_(0,"  last functions entered through the interpreter (of %u):\n",n);   /* pikmin4-recomp patch: crash_detail */
++    for(u32 k=n>64? n-64 : 0; k<n; k++) logf_(0,"    %.3f s thread %u %llx\n",g_iring[k&63].ns/1e9,g_iring[k&63].tid,(unsigned long long)g_iring[k&63].pc); }
+   save_hints();
+   fatal("The game crashed (invalid memory access). See the .log.");
+ }
