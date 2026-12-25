@@ -4,7 +4,7 @@ Notes for picking the work back up. The detailed history of every patch and meas
 
 ## State when paused
 
-- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0046`. `build\Pikmin4.exe` is built from exactly that set.
+- Branch `perf-smooth`. The SwitchRECOMP submodule's local changes are `patches/0001`–`0047`. `build\Pikmin4.exe` is built from exactly that set.
 - The maintainer's own files: `build\Pikmin4.ini` (a copy is kept as `build\Pikmin4.ini.bak`), `build\Pikmin4_data\save`, `build\vulkan_native\shader_cache`, and his F3 captures in `build\captures` (the Dec 20 15:27–20:40 shots are his). Don't change or delete any of these without his say-so, and never test while he's playing.
 - The maintainer's last choice (Dec 22): **visual bugs first**, then 60 fps. No texture-cache redesign for now.
 
@@ -86,4 +86,7 @@ Build: `.\scripts\build-runtime.ps1 -Python python -Cc C:\WinLibs\mingw64\bin\gc
   frame: compare it in a black cutscene / green-glow frame.
 - 0046: crash reports show -64..+512 bytes around each pointer register and the stack, plus the last interpreter
   entries. The sead heap ring stays empty in this game (UE4, no sead::ExpHeap).
+- 0047: LDAR/STLR/LDAXR are real acquire/release atomics; the 128-bit CAS uses lock cmpxchg16b. A rare startup crash
+  (garbage FName length from a zero-filled blob, loader thread) gave 0 repeats in 180 quick starts; 0047 is a
+  correctness fix, not a proven cure. Installed DLL is recomp #13 (`build\recomp13`); `build\recomp12` is the fallback.
 - PC crash of 12/23 was bugcheck 0x7C (network driver), not the game.
