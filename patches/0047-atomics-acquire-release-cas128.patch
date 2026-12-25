@@ -1,0 +1,74 @@
+pikmin4-recomp patch 0047: acq_rel, cas128. LDAR/STLR become real seq_cst atomics (were a volatile load, and a plain store plus a fence after it, which let GCC move ordinary loads above an LDAR and earlier stores below an STLR); load-exclusives are acquire loads; DMB LD is an acquire fence. The 128-bit CAS behind STXP uses cmpxchg16b in GCC builds too: without -mcx16 it fell back to a split check-high/CAS-low/store-high, which other threads could see half done (a reader's LDXP/STXP accepted torn pairs in a stress test). Needs a full recompile (cpu.h changes the object cache key).
+--- a/a64.py
++++ b/a64.py
+@@ -349,7 +349,7 @@
+     if g.static:
+         op2 = g.v('op2'); crm = g.v('CRm')
+         if op2 == 6: return 'CBAR();'                 # ISB
+-        if (crm & 3) == 1: return 'CBAR();'           # DMB/DSB ld-only
++        if (crm & 3) == 1: return 'DMB_LD();'         # DMB/DSB ld-only (pikmin4-recomp patch: acq_rel)
+         return 'SWR_FENCE();'
+     return 'SWR_FENCE();'
+ 
+@@ -523,8 +523,12 @@
+         if L: return '{ u64 v1_,v2_; ldxp(c,M,%s,%d,&v1_,&v2_); %s %s }' % (A, size, g.setX('rt', 'v1_'), g.setX('rt2', 'v2_'))
+         return g.setW('rs', 'stxp(c,M,%s,%d,%s,%s)' % (A, size, g.X('rt'), g.X('rt2')))
+     if o2 and not o1:
+-        if L: return g.setX('rt', '*(volatile %s*)MP(%s)' % (['u8', 'u16', 'u32', 'u64'][size], A))
+-        return '{ %s(%s,%s); SWR_FENCE(); }' % (WR[size], A, g.X('rt'))
++        # pikmin4-recomp patch: acq_rel. LDAR/STLR as real atomics (cpu.h LDAR_/STLR_). A volatile load and a plain
++        # store followed by a fence let GCC move ordinary loads above the LDAR and earlier stores below the STLR,
++        # so another thread could see a flag before the data it guards
++        T = ['u8', 'u16', 'u32', 'u64'][size]
++        if L: return g.setX('rt', 'LDAR_(%s,%s)' % (T, A))
++        return 'STLR_(%s,%s,%s);' % (T, A, g.X('rt'))
+     return None
+ 
+ 
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -304,8 +304,15 @@
+ #define STLR_(T,a,v) __atomic_store_n((T*)MP(a),(T)(v),__ATOMIC_SEQ_CST)
+ #define DMB_LD()     __atomic_thread_fence(__ATOMIC_ACQUIRE)
+ #endif
++/* pikmin4-recomp patch: acq_rel. load-exclusives are acquire loads (LDAXR needs it; for LDXR it is only stronger).
++   A plain load let GCC hoist later loads above it, or keep it in a register across a spin loop. Free on x86 */
++#if defined(__TINYC__)
++#define LDA_(T,a)    (*(volatile T*)MP(a))
++#else
++#define LDA_(T,a)    __atomic_load_n((T*)MP(a),__ATOMIC_ACQUIRE)
++#endif
+ SWR_INLINE u64 ldx(CPU* c, u8* M, u64 a, u32 sz){
+-  u64 v; switch(sz){ case 0: v=RD8(a); break; case 1: v=RD16(a); break; case 2: v=RD32(a); break; default: v=RD64(a); }
++  u64 v; switch(sz){ case 0: v=LDA_(u8,a); break; case 1: v=LDA_(u16,a); break; case 2: v=LDA_(u32,a); break; default: v=LDA_(u64,a); }
+   c->excl_addr=a; c->excl_val=v; c->excl_size=sz; c->excl_on=1; return v; }
+ 
+ SWR_INLINE u32 stx(CPU* c, u8* M, u64 a, u32 sz, u64 v){
+@@ -317,8 +324,8 @@
+   c->excl_on=0; return ok?0:1; }
+ 
+ SWR_INLINE void ldxp(CPU* c, u8* M, u64 a, u32 sz, u64* v1, u64* v2){
+-  if(sz==2){ u64 t=RD64(a); *v1=(u32)t; *v2=t>>32; c->excl_val=t; c->excl_val2=0; }
+-  else { *v1=RD64(a); *v2=RD64(a+8); c->excl_val=*v1; c->excl_val2=*v2; }
++  if(sz==2){ u64 t=LDA_(u64,a); *v1=(u32)t; *v2=t>>32; c->excl_val=t; c->excl_val2=0; }
++  else { *v1=LDA_(u64,a); *v2=LDA_(u64,a+8); c->excl_val=*v1; c->excl_val2=*v2; }
+   c->excl_addr=a; c->excl_size=sz|0x10; c->excl_on=1; }
+ 
+ SWR_INLINE u32 stxp(CPU* c, u8* M, u64 a, u32 sz, u64 v1, u64 v2){
+--- a/runtime/cpu_helpers.c
++++ b/runtime/cpu_helpers.c
+@@ -238,6 +238,14 @@
+ #if defined(__x86_64__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+   unsigned __int128 o=((unsigned __int128)o1<<64)|o0, n=((unsigned __int128)n1<<64)|n0;
+   return __sync_bool_compare_and_swap((unsigned __int128*)p,o,n);
++#elif defined(__x86_64__)
++  /* pikmin4-recomp patch: cas128. gcc only defines the macro above with -mcx16, which the game build doesn't pass,
++     so LDXP/STXP pairs fell to the split CAS below: another thread could change the high half between the check
++     and the store, or both threads could win. cmpxchg16b is on every x86-64 CPU Windows 8.1+ runs on */
++  if(((u64)p)&15){ u32 ok=swr_cas64(p,o0,n0); if(ok && !swr_cas64(p+1,o1,n1)){ swr_cas64(p,n0,o0); ok=0; } return ok; }
++  unsigned char ok;
++  __asm__ __volatile__("lock; cmpxchg16b %1\n\tsete %0" : "=q"(ok), "+m"(*(volatile u64(*)[2])p), "+a"(o0), "+d"(o1) : "b"(n0), "c"(n1) : "memory","cc");
++  return ok;
+ #else
+   /* no cmpxchg16b: CAS the low half, compare the high half */
+   if(__atomic_load_n(&p[1],__ATOMIC_SEQ_CST)!=o1) return 0;
