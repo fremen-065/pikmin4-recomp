@@ -136,5 +136,6 @@ controller letter grid.
 
 ## License
 
-Our code: AGPL-3.0 ([LICENSE](LICENSE)). SwitchRecomp keeps its own license and notices. Nothing here grants any
+Our code: AGPL-3.0 ([LICENSE](LICENSE)). Our patches to the Vulkan renderer: GPL-3.0-or-later
+([LICENSES/GPL-3.0.txt](LICENSES/GPL-3.0.txt), see [NOTICE.md](NOTICE.md)). SwitchRecomp keeps its own license and notices. Nothing here grants any
 right to Pikmin 4, which belongs to Nintendo.
