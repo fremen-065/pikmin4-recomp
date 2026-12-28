@@ -1,5 +1,9 @@
 # Pikmin 4 Recomp
 
+> [!WARNING]
+> **Alpha build.** This project is under active development. Bugs, visual imperfections and performance issues are
+> expected at this stage, and behavior may change between builds.
+
 An unofficial static recompilation of **Pikmin 4** (Nintendo Switch, title ID `0100B7C00933A000`) into a native
 Windows x86-64 program, with a 60 fps mode and adjustable internal resolution.
 
